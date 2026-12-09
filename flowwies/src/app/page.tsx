@@ -940,11 +940,30 @@ export default function FlowwiesApp() {
     }
   };
 
-  const handleExportAttendanceCsv = () => {
+  const handleExportAttendanceCsv = async () => {
     const token = session?.access_token;
     if (!token) return;
     const url = `${API_URL}/hrms/attendance/export?month=${attendanceReportMonth}`;
-    window.open(url, "_blank");
+    try {
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "Failed to export attendance CSV.");
+      }
+      const blob = await res.blob();
+      const blobUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = `attendance_${attendanceReportMonth}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(blobUrl);
+    } catch (e: any) {
+      showNotification(e?.message || "Failed to export attendance CSV.");
+    }
   };
 
   const loadPayslips = (jwt: string, targetUserId: string) => {
