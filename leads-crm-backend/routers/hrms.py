@@ -134,13 +134,12 @@ def record_password_changed(user=Depends(get_current_user)):
 @router.patch("/me/profile")
 def update_my_profile(body: ProfileSelfUpdate, user=Depends(get_current_user)):
     client = get_client_for_user(user.token)
-    admin_client = get_admin_client() or client
     update_data = body.model_dump(exclude_unset=True)
     if not update_data:
         return {"status": "noop"}
 
     # Employees cannot edit their email or mobile phone number
-    prof = admin_client.table("profiles").select("role_level, hrms_role").eq("id", user.id).execute()
+    prof = client.table("profiles").select("role_level, hrms_role").eq("id", user.id).execute()
     prof_data = prof.data[0] if (prof and prof.data) else {}
     is_mgr = (
         (prof_data.get("role_level") or 0) >= 1
@@ -160,13 +159,9 @@ def update_my_profile(body: ProfileSelfUpdate, user=Depends(get_current_user)):
 
     try:
         clean_uid = user.id.strip() if isinstance(user.id, str) else str(user.id)
-        res = update_hrms_profile(admin_client, clean_uid, update_data)
+        res = update_hrms_profile(client, clean_uid, update_data)
         if not res.data:
-            # Fallback: if user.id from auth.users does not match profile.id, match by user.email
-            if hasattr(user, "email") and user.email:
-                res = admin_client.table("profiles").update(update_data).eq("email", user.email.lower().strip()).execute()
-        if not res.data:
-            raise HTTPException(status_code=400, detail="Profile update affected 0 rows. Please check if profile exists.")
+            raise HTTPException(status_code=404, detail="Profile not found for authenticated user.")
         return res.data[0]
     except HTTPException:
         raise
@@ -235,8 +230,15 @@ def get_team(user=Depends(get_current_user)):
 
 @router.patch("/team/{member_id}")
 def update_member_by_manager(member_id: str, body: TeamMemberAdminUpdate, user=Depends(require_hrms_manager)):
+    import uuid
+    try:
+        clean_pid = str(uuid.UUID(member_id.strip()))
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid member_id: must be a valid UUID.")
+
     client = get_client_for_user(user.token)
     admin_client = get_admin_client() or client
+    provided_fields = body.model_fields_set
     update_data = {}
 
     target_role = body.role or body.hrms_role
@@ -249,54 +251,60 @@ def update_member_by_manager(member_id: str, body: TeamMemberAdminUpdate, user=D
         if role_id:
             update_data["role_id"] = role_id
 
-    if body.departments is not None:
-        sync_member_departments(admin_client, member_id, body.departments)
+    if "departments" in provided_fields and body.departments is not None:
+        sync_member_departments(admin_client, clean_pid, body.departments)
         has_growth = any(d.lower() == "growth" for d in body.departments)
         update_data["can_access_crm"] = has_growth
 
-    if body.manager_id is not None:
-        update_data["manager_id"] = body.manager_id.strip() if (body.manager_id and body.manager_id.strip()) else None
+    if "manager_id" in provided_fields:
+        mgr_val = body.manager_id.strip() if isinstance(body.manager_id, str) else body.manager_id
+        if not mgr_val:
+            update_data["manager_id"] = None
+        else:
+            try:
+                update_data["manager_id"] = str(uuid.UUID(str(mgr_val)))
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid manager_id: must be a valid UUID.")
 
-    if body.can_access_crm is not None:
+    if "can_access_crm" in provided_fields and body.can_access_crm is not None:
         update_data["can_access_crm"] = body.can_access_crm
 
-    if body.is_active is not None:
+    if "is_active" in provided_fields and body.is_active is not None:
         update_data["is_active"] = body.is_active
 
-    # Full profile fields editable by manager
-    for field in [
-        "full_name", "email", "emp_code", "phone", "personal_email",
+    required_fields = {"full_name", "email"}
+    clearable_fields = [
+        "emp_code", "phone", "personal_email",
         "dob", "date_joined", "emergency_contact_name", "emergency_contact_phone",
         "address", "city", "state", "pin_code",
         "bank_account_holder", "bank_name", "bank_account_number",
-        "ifsc_code", "upi_id"
-    ]:
-        val = getattr(body, field, None)
-        if val is not None:
+        "ifsc_code", "upi_id",
+    ]
+
+    for field in required_fields:
+        if field in provided_fields:
+            val = getattr(body, field, None)
+            v_clean = val.strip() if isinstance(val, str) else val
+            if not v_clean:
+                raise HTTPException(status_code=400, detail=f"{field} cannot be empty.")
+            update_data[field] = v_clean.lower() if field == "email" else v_clean
+
+    for field in clearable_fields:
+        if field in provided_fields:
+            val = getattr(body, field, None)
             if isinstance(val, str):
                 v_clean = val.strip()
-                val = v_clean if v_clean != "" else None
-            elif val == "":
-                val = None
-            update_data[field] = val
+                update_data[field] = v_clean if v_clean != "" else None
+            elif val is None or val == "":
+                update_data[field] = None
+            else:
+                update_data[field] = val
 
     if update_data:
         try:
-            clean_pid = member_id.strip() if isinstance(member_id, str) else str(member_id)
             res = update_team_member_admin(admin_client, clean_pid, update_data)
             if not res.data:
-                # Fallback: if member_id didn't match id in profiles, try matching by email
-                target_email = getattr(body, "email", None)
-                if target_email:
-                    res = admin_client.table("profiles").update(update_data).eq("email", target_email.lower().strip()).execute()
-            if not res.data:
-                # Secondary fallback: find existing profile by id or email
-                find_res = admin_client.table("profiles").select("id").or_(f"id.eq.{clean_pid},email.eq.{clean_pid}").execute()
-                if find_res.data and len(find_res.data) > 0:
-                    real_pid = find_res.data[0]["id"]
-                    res = admin_client.table("profiles").update(update_data).eq("id", real_pid).execute()
-            if not res.data:
-                raise HTTPException(status_code=400, detail="Profile update affected 0 rows. Please verify member ID exists in profiles.")
+                raise HTTPException(status_code=404, detail="Team member profile not found.")
         except HTTPException:
             raise
         except Exception as e:
@@ -400,16 +408,10 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
             err_str = str(admin_auth_err).lower()
             print("Notice on admin.create_user:", admin_auth_err)
             if "already registered" in err_str or "already exists" in err_str or "23505" in err_str:
-                try:
-                    list_res = admin_client.auth.admin.list_users()
-                    users_list = getattr(list_res, "users", list_res) if list_res else []
-                    for u in users_list:
-                        if getattr(u, "email", "").lower() == clean_email:
-                            created_id = str(u.id)
-                            print(f"✓ Found existing Supabase Auth user: {clean_email} -> {created_id}")
-                            break
-                except Exception as list_err:
-                    print("Notice on list_users lookup:", list_err)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"An authentication account with email {clean_email} already exists."
+                )
 
     # 2. Attempt creating in BOTH auth.users and public.profiles via RPC
     if not created_id:
@@ -443,11 +445,20 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
                 created_id = str(auth_res.user.id)
                 print(f"✓ Created Supabase Auth user: {clean_email} -> {created_id}")
         except Exception as auth_err:
+            err_str = str(auth_err).lower()
             print("Notice on auth sign_up:", auth_err)
+            if "already registered" in err_str or "already exists" in err_str or "23505" in err_str:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"An authentication account with email {clean_email} already exists."
+                )
 
-    # 4. Final fallback ID if no auth mechanism returned an ID
+    # 4. Fail closed if no verified Auth user ID was returned
     if not created_id:
-        created_id = str(uuid.uuid4())
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to provision authentication account for team member. No profile was created."
+        )
 
     new_prof = {
         "id": created_id,
