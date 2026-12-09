@@ -241,6 +241,7 @@ def update_member_by_manager(member_id: str, body: TeamMemberAdminUpdate, user=D
     provided_fields = body.model_fields_set
     update_data = {}
 
+    # 1. Validate all inputs before performing any database writes
     target_role = body.role or body.hrms_role
     if target_role:
         clean_role = "manager" if target_role.lower() == "manager" else "employee"
@@ -252,7 +253,6 @@ def update_member_by_manager(member_id: str, body: TeamMemberAdminUpdate, user=D
             update_data["role_id"] = role_id
 
     if "departments" in provided_fields and body.departments is not None:
-        sync_member_departments(admin_client, clean_pid, body.departments)
         has_growth = any(d.lower() == "growth" for d in body.departments)
         update_data["can_access_crm"] = has_growth
 
@@ -300,6 +300,7 @@ def update_member_by_manager(member_id: str, body: TeamMemberAdminUpdate, user=D
             else:
                 update_data[field] = val
 
+    # 2. Commit profile update first, then sync department memberships
     if update_data:
         try:
             res = update_team_member_admin(admin_client, clean_pid, update_data)
@@ -309,6 +310,9 @@ def update_member_by_manager(member_id: str, body: TeamMemberAdminUpdate, user=D
             raise
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Database update failed: {str(e)}")
+
+    if "departments" in provided_fields and body.departments is not None:
+        sync_member_departments(admin_client, clean_pid, body.departments)
 
     return {"status": "updated", "data": update_data}
 
@@ -341,9 +345,26 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
 
     clean_email = body.email.strip().lower()
     clean_name = body.full_name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="full_name cannot be empty.")
+    if not clean_email or "@" not in clean_email:
+        raise HTTPException(status_code=400, detail="Valid email is required.")
+
     clean_role = "manager" if body.role.lower() == "manager" else "employee"
-    clean_manager_id = body.manager_id.strip() if (body.manager_id and body.manager_id.strip()) else None
+    raw_manager_id = body.manager_id.strip() if (body.manager_id and body.manager_id.strip()) else None
+    clean_manager_id = None
+    if raw_manager_id:
+        try:
+            clean_manager_id = str(uuid.UUID(raw_manager_id))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid manager_id: must be a valid UUID.")
+
     clean_dob = body.dob.strip() if (body.dob and body.dob.strip()) else None
+    if clean_dob:
+        try:
+            datetime.strptime(clean_dob, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid dob format: must be YYYY-MM-DD.")
 
     # Check if profile with this email already exists
     existing = admin_client.table("profiles").select("id, email, full_name").eq("email", clean_email).execute()
@@ -377,7 +398,6 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
     ).strip()
     temporary_password = configured_pwd if configured_pwd else generate_temporary_password()
 
-    from db.client import supabase_anon
     from services.email import send_welcome_credentials_email
 
     role_res = admin_client.table("hrms_roles").select("id").eq("name", clean_role).execute()
@@ -391,6 +411,7 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
     has_growth = any(d.lower() == "growth" for d in depts) or clean_role == "manager"
 
     created_id = None
+    auth_created_by_admin = False
 
     # 1. Try Supabase Auth Admin API (official, direct, bypasses signup rate-limits and auto-confirms email)
     if hasattr(admin_client, "auth") and hasattr(admin_client.auth, "admin"):
@@ -401,8 +422,9 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
                 "email_confirm": True,
                 "user_metadata": {"full_name": clean_name}
             })
-            if admin_user_res and getattr(admin_user_res, "user", None):
+            if admin_user_res and getattr(admin_user_res, "user", None) and getattr(admin_user_res.user, "id", None):
                 created_id = str(admin_user_res.user.id)
+                auth_created_by_admin = True
                 print(f"✓ Created Supabase Auth user via admin API: {clean_email} -> {created_id}")
         except Exception as admin_auth_err:
             err_str = str(admin_auth_err).lower()
@@ -413,7 +435,7 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
                     detail=f"An authentication account with email {clean_email} already exists."
                 )
 
-    # 2. Attempt creating in BOTH auth.users and public.profiles via RPC
+    # 2. Attempt creating in BOTH auth.users and public.profiles via trusted RPC
     if not created_id:
         try:
             rpc_res = admin_client.rpc("create_team_user", {
@@ -429,31 +451,7 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
         except Exception as rpc_err:
             print("Notice on create_team_user RPC:", rpc_err)
 
-    # 3. Fallback to Supabase anon sign_up if neither admin API nor RPC worked
-    if not created_id and supabase_anon and hasattr(supabase_anon, "auth"):
-        try:
-            auth_res = supabase_anon.auth.sign_up({
-                "email": clean_email,
-                "password": temporary_password,
-                "options": {
-                    "data": {
-                        "full_name": clean_name
-                    }
-                }
-            })
-            if auth_res and auth_res.user and auth_res.user.id:
-                created_id = str(auth_res.user.id)
-                print(f"✓ Created Supabase Auth user: {clean_email} -> {created_id}")
-        except Exception as auth_err:
-            err_str = str(auth_err).lower()
-            print("Notice on auth sign_up:", auth_err)
-            if "already registered" in err_str or "already exists" in err_str or "23505" in err_str:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"An authentication account with email {clean_email} already exists."
-                )
-
-    # 4. Fail closed if no verified Auth user ID was returned
+    # 3. Fail closed if no verified Auth user ID was returned from privileged provisioning
     if not created_id:
         raise HTTPException(
             status_code=500,
@@ -478,10 +476,15 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
     if clean_dob:
         new_prof["dob"] = clean_dob
 
+    def _compensate_auth_user():
+        if auth_created_by_admin and hasattr(admin_client, "auth") and hasattr(admin_client.auth, "admin"):
+            try:
+                admin_client.auth.admin.delete_user(created_id)
+            except Exception as del_err:
+                print(f"Warning: failed to rollback Auth user {created_id}:", del_err)
+
     try:
-        ins = admin_client.table("profiles").upsert(new_prof).execute()
-        if not ins.data:
-            admin_client.table("profiles").insert(new_prof).execute()
+        admin_client.table("profiles").upsert(new_prof).execute()
     except Exception as e:
         err_msg = str(e)
         if "company_department" in err_msg or "22P02" in err_msg:
@@ -494,11 +497,13 @@ def create_team_member(body: TeamMemberCreate, user=Depends(require_hrms_manager
                     new_prof.pop("secondary_department", None)
                     admin_client.table("profiles").upsert(new_prof).execute()
                 except Exception as final_e:
+                    _compensate_auth_user()
                     raise HTTPException(
                         status_code=500,
                         detail=f"Failed to create profile: {str(final_e)}. Please run migration 007_fix_hrms_rls_policies.sql in Supabase SQL editor."
                     )
         else:
+            _compensate_auth_user()
             raise HTTPException(
                 status_code=500,
                 detail=f"Failed to create profile: {err_msg}. Please run migration 007_fix_hrms_rls_policies.sql in Supabase SQL editor."

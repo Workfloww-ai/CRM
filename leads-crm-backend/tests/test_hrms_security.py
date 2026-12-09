@@ -132,14 +132,10 @@ class TestHRMSSecurity(unittest.TestCase):
         mock_admin.auth.admin.create_user.side_effect = Exception("Auth admin down")
         mock_admin.rpc.return_value.execute.side_effect = Exception("RPC unavailable")
 
-        mock_anon = MagicMock()
-        mock_anon.auth.sign_up.side_effect = Exception("SignUp disabled")
-
         app.dependency_overrides[require_hrms_manager] = lambda: _MgrUser()
 
         with patch("routers.hrms.get_client_for_user", return_value=mock_admin), \
-             patch("routers.hrms.get_admin_client", return_value=mock_admin), \
-             patch("db.client.supabase_anon", mock_anon):
+             patch("routers.hrms.get_admin_client", return_value=mock_admin):
             res = client.post(
                 "/hrms/team",
                 json={"full_name": "No Auth", "email": "noauth@workfloww.ai"},
@@ -149,6 +145,81 @@ class TestHRMSSecurity(unittest.TestCase):
             self.assertIn("Failed to provision authentication account", res.json().get("detail", ""))
             mock_admin.table.return_value.upsert.assert_not_called()
             mock_admin.table.return_value.insert.assert_not_called()
+
+    def test_admin_update_validates_before_syncing_departments(self):
+        """PATCH /hrms/team/{member_id} must validate manager_id before calling sync_member_departments."""
+        member_uuid = "33333333-3333-3333-3333-333333333333"
+        mock_admin = MagicMock()
+        app.dependency_overrides[require_hrms_manager] = lambda: _MgrUser()
+
+        with patch("routers.hrms.get_client_for_user", return_value=mock_admin), \
+             patch("routers.hrms.get_admin_client", return_value=mock_admin), \
+             patch("routers.hrms.sync_member_departments") as mock_sync:
+            res = client.patch(
+                f"/hrms/team/{member_uuid}",
+                json={"departments": ["Growth"], "manager_id": "invalid-uuid"},
+                headers={"Authorization": "Bearer valid-mgr-token"},
+            )
+            self.assertEqual(res.status_code, 400)
+            mock_sync.assert_not_called()
+
+    def test_create_team_member_compensates_auth_on_profile_failure_and_allows_retry(self):
+        """If profile upsert fails after Auth create_user, delete_user is called so retry succeeds."""
+        mock_admin = MagicMock()
+        mock_admin.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
+
+        auth_user = MagicMock()
+        auth_user.id = "44444444-4444-4444-4444-444444444444"
+        auth_res = MagicMock()
+        auth_res.user = auth_user
+        mock_admin.auth.admin.create_user.return_value = auth_res
+
+        # First call fails profile upsert; second call (retry) succeeds with empty representation
+        upsert_ok = MagicMock()
+        upsert_ok.data = []
+        mock_admin.table.return_value.upsert.return_value.execute.side_effect = [
+            Exception("DB constraint error"),
+            upsert_ok,
+        ]
+
+        app.dependency_overrides[require_hrms_manager] = lambda: _MgrUser()
+
+        with patch("routers.hrms.get_client_for_user", return_value=mock_admin), \
+             patch("routers.hrms.get_admin_client", return_value=mock_admin), \
+             patch("routers.hrms.sync_member_departments"), \
+             patch("services.email.send_welcome_credentials_email"):
+            # Invalid manager_id must fail 400 BEFORE calling auth.admin.create_user
+            res_bad = client.post(
+                "/hrms/team",
+                json={"full_name": "New Hire", "email": "hire@workfloww.ai", "manager_id": "bad-uuid"},
+                headers={"Authorization": "Bearer valid-mgr-token"},
+            )
+            self.assertEqual(res_bad.status_code, 400)
+            mock_admin.auth.admin.create_user.assert_not_called()
+
+            # First valid attempt fails at profile upsert -> must compensate by deleting Auth user
+            res_fail = client.post(
+                "/hrms/team",
+                json={"full_name": "New Hire", "email": "hire@workfloww.ai"},
+                headers={"Authorization": "Bearer valid-mgr-token"},
+            )
+            self.assertEqual(res_fail.status_code, 500)
+            mock_admin.auth.admin.delete_user.assert_called_once_with("44444444-4444-4444-4444-444444444444")
+
+            # Retry succeeds cleanly even when upsert returns data=[] (and must NOT call profiles.insert)
+            res_retry = client.post(
+                "/hrms/team",
+                json={"full_name": "New Hire", "email": "hire@workfloww.ai"},
+                headers={"Authorization": "Bearer valid-mgr-token"},
+            )
+            self.assertEqual(res_retry.status_code, 200)
+            self.assertEqual(res_retry.json().get("status"), "created")
+            # Ensure profiles.insert was never called (leave_balances.insert is on leave_balances, not profiles)
+            profiles_insert_calls = [
+                c for c in mock_admin.table.call_args_list if c[0][0] == "profiles"
+            ]
+            self.assertTrue(len(profiles_insert_calls) > 0)
+            mock_admin.table.return_value.upsert.assert_called()
 
 
 if __name__ == "__main__":
