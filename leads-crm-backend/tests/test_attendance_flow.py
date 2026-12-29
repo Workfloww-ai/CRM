@@ -623,6 +623,106 @@ class TestAttendanceFlow(unittest.TestCase):
         self.assertEqual(mock_wa_msg.call_count, 1)
         self.assertIn("2026-12-28", mock_wa_msg.call_args[0][1])
 
+    @patch("routers.attendance.get_client_for_user")
+    def test_my_history_includes_approved_leaves(self, mock_get_client):
+        """GET /hrms/attendance/my-history merges approved leave_requests into attendance history."""
+        from types import SimpleNamespace
+        from auth.dependencies import get_current_user
+
+        mock_db = MagicMock()
+        mock_get_client.return_value = mock_db
+
+        def table_side_effect(name):
+            t = MagicMock()
+            if name == "attendance_records":
+                t.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = [
+                    {
+                        "id": "rec-1",
+                        "user_id": "emp-uuid-1",
+                        "date": "2026-12-26",
+                        "check_in_at": "2026-12-26T09:00:00+05:30",
+                        "check_out_at": "2026-12-26T18:00:00+05:30",
+                        "status": "checked_out",
+                        "work_hours": 9.0,
+                    }
+                ]
+            elif name == "leave_requests":
+                t.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [
+                    {
+                        "id": "lv-1",
+                        "user_id": "emp-uuid-1",
+                        "leave_type": "On Leave",
+                        "start_date": "2026-12-28",
+                        "end_date": "2026-12-28",
+                        "status": "approved",
+                        "reason": "Marked On Leave via WhatsApp",
+                    }
+                ]
+            return t
+
+        mock_db.table.side_effect = table_side_effect
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+            id="emp-uuid-1", email="test@workfloww.ai", role="authenticated", token="tok"
+        )
+        try:
+            res = client.get("/hrms/attendance/my-history")
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
+
+        self.assertEqual(res.status_code, 200)
+        rows = res.json()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["date"], "2026-12-28")
+        self.assertEqual(rows[0]["status"], "on_leave")
+        self.assertTrue(rows[0]["is_leave"])
+
+    @patch("routers.attendance.get_admin_client")
+    def test_manager_manual_correction_updates_record(self, mock_admin_client):
+        """Managers can edit/regularize an employee's attendance record via /manual-correction."""
+        from types import SimpleNamespace
+        from auth.permissions import require_hrms_manager_or_admin
+
+        mock_db = MagicMock()
+        mock_admin_client.return_value = mock_db
+        mock_db.table.return_value.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [
+            {
+                "id": "rec-miss-1",
+                "user_id": "emp-uuid-1",
+                "date": "2026-12-10",
+                "check_in_at": "2026-12-10T10:19:00+05:30",
+                "check_out_at": None,
+                "status": "checked_in",
+                "notes": "Missing Check-Out",
+            }
+        ]
+        mock_db.table.return_value.update.return_value.eq.return_value.execute.return_value.data = [
+            {
+                "id": "rec-miss-1",
+                "status": "checked_out",
+                "work_hours": 8.0,
+                "notes": "Regularized on employee request",
+            }
+        ]
+
+        app.dependency_overrides[require_hrms_manager_or_admin] = lambda: SimpleNamespace(
+            id="mgr-1", email="mgr@workfloww.ai", role="authenticated", token="tok"
+        )
+        try:
+            res = client.post("/hrms/attendance/manual-correction", json={
+                "user_id": "emp-uuid-1",
+                "date": "2026-12-10",
+                "status": "checked_out",
+                "check_in_at": "2026-12-10T10:19:00+05:30",
+                "check_out_at": "2026-12-10T18:19:00+05:30",
+                "notes": "Regularized on employee request",
+            })
+        finally:
+            app.dependency_overrides.pop(require_hrms_manager_or_admin, None)
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["status"], "checked_out")
+        self.assertEqual(res.json()["work_hours"], 8.0)
+
 
 if __name__ == "__main__":
     unittest.main()
