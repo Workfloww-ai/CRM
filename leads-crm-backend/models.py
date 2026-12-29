@@ -349,6 +349,8 @@ class ShiftCreate(BaseModel):
 
 
 class AttendanceManualCorrection(BaseModel):
+    user_id: Optional[str] = None
+    date: Optional[str] = None
     status: Optional[str] = None
     check_in_at: Optional[str] = None
     check_out_at: Optional[str] = None

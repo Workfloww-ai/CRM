@@ -424,8 +424,9 @@ def get_my_attendance_history(
         start_date, end_date = get_month_date_range(month)
         query = query.gte("date", start_date).lte("date", end_date)
 
+    records = []
     try:
-        return query.execute().data or []
+        records = query.execute().data or []
     except Exception as e:
         logger.warning(f"Error fetching attendance history: {e}")
         try:
@@ -434,9 +435,146 @@ def get_my_attendance_history(
             if month:
                 start_date, end_date = get_month_date_range(month)
                 plain = plain.gte("date", start_date).lte("date", end_date)
-            return plain.execute().data or []
+            records = plain.execute().data or []
         except Exception:
-            return []
+            records = []
+
+    # Also include approved leaves (On Leave, WFH, Casual, etc.) so leave days appear in My Attendance History
+    existing_dates = {r.get("date") for r in records if r.get("date")}
+    today_str = get_ist_today_str()
+    try:
+        leave_q = client.table("leave_requests").select("*") \
+            .eq("user_id", user.id).eq("status", "approved")
+        if month:
+            start_date, end_date = get_month_date_range(month)
+            leave_q = leave_q.gte("end_date", start_date).lte("start_date", end_date)
+        leaves = leave_q.execute().data or []
+    except Exception as e:
+        logger.warning(f"Error fetching leave_requests for /my-history: {e}")
+        leaves = []
+
+    for lv in leaves:
+        s_str = str(lv.get("start_date") or "")[:10]
+        e_str = str(lv.get("end_date") or s_str)[:10]
+        if not s_str:
+            continue
+        try:
+            cur_dt = datetime.strptime(s_str, "%Y-%m-%d").date()
+            end_dt = datetime.strptime(e_str, "%Y-%m-%d").date()
+            today_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
+            if end_dt > today_dt:
+                end_dt = today_dt
+            if month:
+                m_start, m_end = get_month_date_range(month)
+                m_start_dt = datetime.strptime(m_start, "%Y-%m-%d").date()
+                m_end_dt = datetime.strptime(m_end, "%Y-%m-%d").date()
+                if cur_dt < m_start_dt:
+                    cur_dt = m_start_dt
+                if end_dt > m_end_dt:
+                    end_dt = m_end_dt
+            l_type = (lv.get("leave_type") or "Leave").strip()
+            is_wfh = l_type.upper() == "WFH"
+            while cur_dt <= end_dt:
+                d_str = cur_dt.isoformat()
+                if d_str not in existing_dates:
+                    existing_dates.add(d_str)
+                    records.append({
+                        "id": f"leave-{lv.get('id', d_str)}-{d_str}",
+                        "user_id": user.id,
+                        "date": d_str,
+                        "check_in_at": None,
+                        "check_out_at": None,
+                        "work_hours": None,
+                        "status": "wfh" if is_wfh else "on_leave",
+                        "leave_type": l_type,
+                        "notes": lv.get("reason") or "",
+                        "check_in_source": "leave",
+                        "is_leave": True,
+                    })
+                cur_dt += timedelta(days=1)
+        except Exception as e:
+            logger.warning(f"Error expanding leave dates for /my-history: {e}")
+
+    records.sort(key=lambda r: str(r.get("date") or ""), reverse=True)
+    return records[:limit]
+
+
+def _apply_manual_correction(client, existing_rec: Optional[dict], user_id: str, date_str: str, body: AttendanceManualCorrection) -> dict:
+    """Shared helper for manager/admin manual attendance edits."""
+    check_in_at = body.check_in_at if body.check_in_at is not None else (existing_rec or {}).get("check_in_at")
+    check_out_at = body.check_out_at if body.check_out_at is not None else (existing_rec or {}).get("check_out_at")
+
+    work_hours = (existing_rec or {}).get("work_hours")
+    if check_in_at and check_out_at:
+        try:
+            work_hours = _hours_between(check_in_at, _to_ist(check_out_at))
+        except Exception:
+            pass
+
+    status = body.status
+    if not status:
+        if check_in_at and check_out_at:
+            status = "checked_out"
+        elif check_in_at:
+            status = "checked_in"
+        else:
+            status = (existing_rec or {}).get("status") or "absent"
+
+    payload = {
+        "status": status,
+        "check_in_at": check_in_at,
+        "check_out_at": check_out_at,
+        "work_hours": work_hours,
+        "pending_action": None,
+        "pending_action_at": None,
+    }
+    if body.notes is not None:
+        payload["notes"] = body.notes
+    elif check_out_at and (existing_rec or {}).get("notes") == "Missing Check-Out":
+        payload["notes"] = "Regularized by manager"
+
+    if existing_rec and existing_rec.get("id"):
+        res = client.table("attendance_records").update(payload).eq("id", existing_rec["id"]).execute()
+        return res.data[0] if res.data else {**existing_rec, **payload}
+
+    insert_payload = {
+        **payload,
+        "user_id": user_id,
+        "date": date_str,
+        "check_in_source": "manual",
+    }
+    res = client.table("attendance_records").insert(insert_payload).execute()
+    return res.data[0] if res.data else insert_payload
+
+
+@router.patch("/records/{record_id}")
+def update_attendance_record(
+    record_id: str,
+    body: AttendanceManualCorrection,
+    user=Depends(require_hrms_manager_or_admin),
+):
+    """Manager/admin manual correction for an existing attendance record."""
+    client = get_admin_client() or get_client_for_user(user.token)
+    existing = client.table("attendance_records").select("*").eq("id", record_id).execute().data
+    if not existing:
+        raise HTTPException(status_code=404, detail="Attendance record not found")
+    rec = existing[0]
+    return _apply_manual_correction(client, rec, rec["user_id"], rec["date"], body)
+
+
+@router.post("/manual-correction")
+def manual_attendance_correction(
+    body: AttendanceManualCorrection,
+    user=Depends(require_hrms_manager_or_admin),
+):
+    """Manager/admin manual correction by user_id + date (creates record if missing)."""
+    if not body.user_id or not body.date:
+        raise HTTPException(status_code=400, detail="user_id and date are required")
+    client = get_admin_client() or get_client_for_user(user.token)
+    existing = client.table("attendance_records").select("*") \
+        .eq("user_id", body.user_id).eq("date", body.date).execute().data
+    rec = existing[0] if existing else None
+    return _apply_manual_correction(client, rec, body.user_id, body.date, body)
 
 
 # =========================================================================

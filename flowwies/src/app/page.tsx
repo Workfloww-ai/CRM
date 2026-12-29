@@ -293,6 +293,17 @@ export default function FlowwiesApp() {
   const [pendingLeaveCount, setPendingLeaveCount] = useState<number>(0);
   const [nextHoliday, setNextHoliday] = useState<any>(null);
   const [myLeaves, setMyLeaves] = useState<LeaveRequest[]>([]);
+  const [teamAttendanceDate, setTeamAttendanceDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [editingAttendance, setEditingAttendance] = useState<{
+    user_id: string;
+    full_name: string;
+    date: string;
+    status: string;
+    check_in_time: string;
+    check_out_time: string;
+    notes: string;
+  } | null>(null);
+  const [savingAttendanceEdit, setSavingAttendanceEdit] = useState(false);
   const [showMyRequests, setShowMyRequests] = useState<boolean>(false);
   const [myRequestsFilter, setMyRequestsFilter] = useState<"all" | "pending" | "approved" | "declined">("all");
   const [leaveApprovals, setLeaveApprovals] = useState<LeaveRequest[]>([]);
@@ -490,7 +501,7 @@ export default function FlowwiesApp() {
           .then((d) => { if (d) setTeamAttendanceToday(d); })
           .catch(() => {});
       }
-      loadCalendar(jwt, calMonth, calYear);
+      loadCalendar(jwt, calMonth, calYear, true);
     }, 30000);
     return () => clearInterval(interval);
   }, [session?.access_token, profile?.is_manager, calMonth, calYear]);
@@ -804,15 +815,56 @@ export default function FlowwiesApp() {
     }
   };
 
-  const loadTeamAttendance = (jwt: string) => {
+  const loadTeamAttendance = (jwt: string, targetDate?: string) => {
     setTeamAttendanceLoading(true);
-    fetch(`${API_URL}/hrms/attendance/team`, {
+    const d = targetDate || teamAttendanceDate;
+    const qs = d ? `?target_date=${encodeURIComponent(d)}` : "";
+    fetch(`${API_URL}/hrms/attendance/team${qs}`, {
       headers: { Authorization: `Bearer ${jwt}` },
     })
       .then((r) => r.json())
-      .then((d) => setTeamAttendanceToday(d))
+      .then((data) => setTeamAttendanceToday(data))
       .catch(console.error)
       .finally(() => setTeamAttendanceLoading(false));
+  };
+
+  const handleSaveAttendanceEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAttendance || !session?.access_token) return;
+    setSavingAttendanceEdit(true);
+    try {
+      const toIstIso = (dateStr: string, hhmm: string) =>
+        hhmm ? `${dateStr}T${hhmm.length === 5 ? `${hhmm}:00` : hhmm}+05:30` : null;
+
+      const res = await fetch(`${API_URL}/hrms/attendance/manual-correction`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          user_id: editingAttendance.user_id,
+          date: editingAttendance.date,
+          status: editingAttendance.status || null,
+          check_in_at: toIstIso(editingAttendance.date, editingAttendance.check_in_time),
+          check_out_at: toIstIso(editingAttendance.date, editingAttendance.check_out_time),
+          notes: editingAttendance.notes || null,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showNotification(err.detail || "Could not update attendance.");
+        return;
+      }
+      showNotification(`Updated attendance for ${editingAttendance.full_name}.`);
+      setEditingAttendance(null);
+      loadTeamAttendance(session.access_token, editingAttendance.date);
+      loadAttendanceData(session.access_token, profile || undefined);
+    } catch {
+      showNotification("Error updating attendance.");
+    } finally {
+      setSavingAttendanceEdit(false);
+    }
   };
 
   const loadAttendanceReport = (jwt: string, month: string) => {
@@ -1013,7 +1065,7 @@ export default function FlowwiesApp() {
       .catch(console.error);
   };
 
-  const loadCalendar = (jwt: string, m: number, y: number) => {
+  const loadCalendar = (jwt: string, m: number, y: number, silent: boolean = false) => {
     const startStr = `${y}-${String(m + 1).padStart(2, "0")}-01`;
     const lastDay = new Date(y, m + 1, 0).getDate();
     const endStr = `${y}-${String(m + 1).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
@@ -1021,12 +1073,15 @@ export default function FlowwiesApp() {
     fetch(`${API_URL}/hrms/leave/calendar?start_date=${startStr}&end_date=${endStr}`, {
       headers: { Authorization: `Bearer ${jwt}` },
     })
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
+        if (!d) return;
         setCalendarLeaves(d.leaves || []);
         setCalHolidays(d.holidays || []);
       })
-      .catch(console.error);
+      .catch((err) => {
+        if (!silent) console.error(err);
+      });
   };
 
   const getInitials = (name?: string) => {
@@ -2554,7 +2609,9 @@ export default function FlowwiesApp() {
                           )}
                         </td>
                         <td className="py-3 px-3">
-                          {rec.check_out_at ? (
+                          {rec.status === "on_leave" || rec.status === "wfh" ? (
+                            <span className="text-xs text-[var(--muted)]">—</span>
+                          ) : rec.check_out_at ? (
                             <div>
                               <span className="font-bold">
                                 {new Date(rec.check_out_at).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
@@ -2575,7 +2632,9 @@ export default function FlowwiesApp() {
                           {rec.work_hours ? `${rec.work_hours}h` : rec.check_in_at && !rec.check_out_at && rec.date < new Date().toISOString().slice(0, 10) ? <span className="text-red-500 text-xs italic">Incomplete</span> : "—"}
                         </td>
                         <td className="py-3 px-3">
-                          {rec.check_in_within_geofence ? (
+                          {rec.status === "on_leave" || rec.status === "wfh" ? (
+                            <span className="text-xs text-[var(--muted)]">—</span>
+                          ) : rec.check_in_within_geofence ? (
                             <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1">
                               <CheckCircle2 size={11} /> Verified
                             </span>
@@ -2587,7 +2646,15 @@ export default function FlowwiesApp() {
                         </td>
                         <td className="py-3 px-3">
                           <div className="flex flex-col gap-1 items-start">
-                            {rec.check_in_at && !rec.check_out_at && rec.date < new Date().toISOString().slice(0, 10) ? (
+                            {rec.status === "on_leave" ? (
+                              <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-900 border border-purple-300 inline-flex items-center gap-1">
+                                🌴 {rec.leave_type || "On Leave"}
+                              </span>
+                            ) : rec.status === "wfh" ? (
+                              <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-900 border border-blue-300 inline-flex items-center gap-1">
+                                🏠 WFH
+                              </span>
+                            ) : rec.check_in_at && !rec.check_out_at && rec.date < new Date().toISOString().slice(0, 10) ? (
                               <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-red-100 text-red-900 border border-red-300 inline-flex items-center gap-1">
                                 🚩 Missing Check-Out
                               </span>
@@ -2676,20 +2743,32 @@ export default function FlowwiesApp() {
 
             {/* Team Table */}
             <div className="bg-white rounded-3xl border-2 border-[var(--ink)] p-6 md:p-8 shadow-[4px_4px_0_var(--hard)]">
-              <div className="flex items-center justify-between mb-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
                 <div>
-                  <h3 className="text-xl font-extrabold">Today's Team Headcount</h3>
-                  <p className="text-xs text-[var(--muted)]">Real-time attendance status across Growth and Tech.</p>
+                  <h3 className="text-xl font-extrabold">Team Headcount</h3>
+                  <p className="text-xs text-[var(--muted)]">Real-time attendance status across Growth and Tech. Managers can edit any day.</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (session?.access_token) loadTeamAttendance(session.access_token);
-                  }}
-                  className="flow-btn sm text-xs"
-                >
-                  <RefreshCw size={13} /> Refresh
-                </button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    type="date"
+                    value={teamAttendanceDate}
+                    onChange={(e) => {
+                      const d = e.target.value;
+                      setTeamAttendanceDate(d);
+                      if (session?.access_token) loadTeamAttendance(session.access_token, d);
+                    }}
+                    className="px-3 py-1.5 rounded-xl border border-[var(--ink)] font-bold text-xs bg-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (session?.access_token) loadTeamAttendance(session.access_token, teamAttendanceDate);
+                    }}
+                    className="flow-btn sm text-xs"
+                  >
+                    <RefreshCw size={13} /> Refresh
+                  </button>
+                </div>
               </div>
 
               {teamAttendanceLoading ? (
@@ -2708,7 +2787,8 @@ export default function FlowwiesApp() {
                         <th className="py-3 px-3">Check-Out</th>
                         <th className="py-3 px-3">Hours</th>
                         <th className="py-3 px-3">Geo-Fence</th>
-                        <th className="py-3 px-3">Today's Status</th>
+                        <th className="py-3 px-3">Status</th>
+                        <th className="py-3 px-3 text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2805,11 +2885,120 @@ export default function FlowwiesApp() {
                                 )}
                               </div>
                             </td>
+                            <td className="py-3 px-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const toHHMM = (iso?: string) => {
+                                    if (!iso) return "";
+                                    const d = new Date(iso);
+                                    if (isNaN(d.getTime())) return "";
+                                    const ist = new Date(d.getTime() + 5.5 * 3600 * 1000);
+                                    return ist.toISOString().slice(11, 16);
+                                  };
+                                  setEditingAttendance({
+                                    user_id: m.employee.id,
+                                    full_name: m.employee.full_name,
+                                    date: teamAttendanceToday?.date || teamAttendanceDate,
+                                    status: rec?.status || m.status || "checked_out",
+                                    check_in_time: toHHMM(rec?.check_in_at),
+                                    check_out_time: toHHMM(rec?.check_out_at),
+                                    notes: rec?.notes || "",
+                                  });
+                                }}
+                                className="px-2.5 py-1 rounded-lg border border-[var(--ink)] bg-white hover:bg-[var(--vt2)] text-xs font-bold transition-colors"
+                              >
+                                Edit
+                              </button>
+                            </td>
                           </tr>
                         );
                       })}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {editingAttendance && (
+                <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+                  <div className="bg-white rounded-3xl border-2 border-[var(--ink)] shadow-[6px_6px_0_var(--hard)] w-full max-w-md p-6">
+                    <div className="flex items-center justify-between mb-4">
+                      <div>
+                        <h4 className="text-lg font-extrabold text-[var(--ink)]">Edit Attendance</h4>
+                        <p className="text-xs text-[var(--muted)]">{editingAttendance.full_name} · {editingAttendance.date}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditingAttendance(null)}
+                        className="text-xs font-bold px-2 py-1 rounded-lg border border-[var(--line2)] hover:bg-[var(--vs)]"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    <form onSubmit={handleSaveAttendanceEdit} className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-bold mb-1">Status</label>
+                        <select
+                          value={editingAttendance.status}
+                          onChange={(e) => setEditingAttendance({ ...editingAttendance, status: e.target.value })}
+                          className="flow-field w-full"
+                        >
+                          <option value="checked_out">Checked Out (Full Day)</option>
+                          <option value="checked_in">Checked In</option>
+                          <option value="half_day">Half Day</option>
+                          <option value="wfh">WFH</option>
+                          <option value="on_leave">On Leave</option>
+                          <option value="absent">Absent</option>
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-bold mb-1">Check-In (IST)</label>
+                          <input
+                            type="time"
+                            value={editingAttendance.check_in_time}
+                            onChange={(e) => setEditingAttendance({ ...editingAttendance, check_in_time: e.target.value })}
+                            className="flow-field w-full"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold mb-1">Check-Out (IST)</label>
+                          <input
+                            type="time"
+                            value={editingAttendance.check_out_time}
+                            onChange={(e) => setEditingAttendance({ ...editingAttendance, check_out_time: e.target.value })}
+                            className="flow-field w-full"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold mb-1">Reason / Notes</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Regularized on employee request"
+                          value={editingAttendance.notes}
+                          onChange={(e) => setEditingAttendance({ ...editingAttendance, notes: e.target.value })}
+                          className="flow-field w-full"
+                        />
+                      </div>
+                      <div className="flex justify-end gap-2 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingAttendance(null)}
+                          className="flow-btn sm text-xs"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={savingAttendanceEdit}
+                          className="flow-btn pri sm text-xs"
+                        >
+                          {savingAttendanceEdit ? "Saving..." : "Save Changes"}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
                 </div>
               )}
             </div>
