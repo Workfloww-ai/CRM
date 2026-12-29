@@ -75,6 +75,7 @@ WEEKOFF_WEEKDAYS = {6}
 
 CHECKIN_WORDS = {"IN", "CHECKIN", "CHECK IN", "CHECK-IN", "CHECK_IN", "BTN_CHECKIN", "PUNCH IN", "START", "PRESENT"}
 CHECKOUT_WORDS = {"OUT", "CHECKOUT", "CHECK OUT", "CHECK-OUT", "CHECK_OUT", "BTN_CHECKOUT", "PUNCH OUT", "LEAVE", "EXIT", "BYE"}
+ON_LEAVE_WORDS = {"ON LEAVE", "ON-LEAVE", "ON_LEAVE", "BTN_ON_LEAVE", "BTN_LEAVE", "LEAVE TODAY", "TAKING LEAVE", "IM ON LEAVE", "I AM ON LEAVE", "I'M ON LEAVE"}
 ACKNOWLEDGMENT_WORDS = {"OK", "OKAY", "K", "THANKS", "THANK YOU", "THX", "TY", "NOTED", "GOT IT", "SURE", "FINE", "COOL", "YES", "YUP", "YEP", "THUMBS UP", "NICE", "SUPER", "LIKE"}
 
 # Fallback default Alt.F Coworking coordinates (Noida / Gurgaon / Delhi NCR standard)
@@ -499,10 +500,14 @@ def get_team_today_attendance(
 
         computed_status = "absent"
         if rec:
-            computed_status = rec.get("status", "checked_in")
-            present_count += 1
-            if rec.get("is_late"):
-                late_count += 1
+            if rec.get("status") == "on_leave":
+                computed_status = "on_leave"
+                on_leave_count += 1
+            else:
+                computed_status = rec.get("status", "checked_in")
+                present_count += 1
+                if rec.get("is_late"):
+                    late_count += 1
         elif leave:
             computed_status = "on_leave"
             on_leave_count += 1
@@ -577,7 +582,16 @@ def get_monthly_attendance_report(
         total_work_hours = sum(float(r.get("work_hours") or 0) for r in emp_records)
         avg_hours = round(total_work_hours / present_days, 2) if present_days > 0 else 0.0
         emp_leaves = [l for l in leaves if l.get("user_id") == uid]
-        leave_days = sum(float(l.get("days_count") or 1) for l in emp_leaves)
+        leave_days = sum(
+            float(l.get("days_count") or 1)
+            for l in emp_leaves
+            if (l.get("leave_type") or "").strip().upper() != "WFH"
+        )
+        wfh_days = sum(
+            float(l.get("days_count") or 1)
+            for l in emp_leaves
+            if (l.get("leave_type") or "").strip().upper() == "WFH"
+        )
 
         report_rows.append({
             "user_id": uid,
@@ -588,6 +602,7 @@ def get_monthly_attendance_report(
             "present_days": present_days,
             "late_days": late_days,
             "leave_days": leave_days,
+            "wfh_days": wfh_days,
             "total_hours": round(total_work_hours, 2),
             "avg_daily_hours": avg_hours,
             "auto_checkout_days": sum(1 for r in emp_records if r.get("auto_checked_out")),
@@ -714,7 +729,7 @@ def handle_whatsapp_webhook_verification(request: Request):
 
 
 def detect_intent(text: str, has_location: bool) -> str:
-    """location | checkin | checkout | ack | other."""
+    """location | on_leave | checkin | checkout | ack | other."""
     if has_location:
         return "location"
     raw = (text or "").strip()
@@ -723,6 +738,15 @@ def detect_intent(text: str, has_location: bool) -> str:
     if not t:
         # Pure emojis (👍, ❤️, 🙏) or empty -> acknowledgment / reaction, not a command
         return "ack" if raw else "other"
+    if (
+        t in ON_LEAVE_WORDS
+        or "ON LEAVE" in t
+        or "ON-LEAVE" in t
+        or "ON_LEAVE" in t
+        or "BTN_ON_LEAVE" in t
+        or "BTN_LEAVE" in t
+    ):
+        return "on_leave"
     words = set(t.split())
     if t in CHECKOUT_WORDS or "CHECKOUT" in words or "CHECK-OUT" in words or "OUT" in words or t.startswith("CHECK OUT") or t.startswith("CHECK-OUT"):
         return "checkout"
@@ -835,6 +859,68 @@ def record_attendance_in_supabase(client, user_id: str, today_str: str, check_in
     return rec_payload
 
 
+def record_leave_in_supabase(client, user_id: str, today_str: str, ist_now: datetime):
+    """
+    Mark employee as approved On Leave for today_str in leave_requests so both
+    the attendance dashboard and the leave calendar reflect it immediately.
+    Returns (record, already_on_leave).
+    """
+    reason = "Marked On Leave via WhatsApp"
+    try:
+        res = client.rpc("record_whatsapp_leave", {
+            "p_user_id": str(user_id),
+            "p_date": today_str,
+            "p_reason": reason,
+        }).execute()
+        if res.data and isinstance(res.data, dict) and "record" in res.data:
+            return res.data.get("record"), res.data.get("status") == "already_on_leave"
+    except Exception as rpc_e:
+        logger.info(f"record_whatsapp_leave rpc fallback: {rpc_e}")
+
+    try:
+        existing = (
+            client.table("leave_requests")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("status", "approved")
+            .lte("start_date", today_str)
+            .gte("end_date", today_str)
+            .execute()
+            .data
+        )
+        if existing:
+            return existing[0], True
+    except Exception as e:
+        logger.warning(f"pre-leave lookup failed: {e}")
+
+    leave_payload = {
+        "user_id": user_id,
+        "leave_type": "On Leave",
+        "start_date": today_str,
+        "end_date": today_str,
+        "days_count": 1.0,
+        "reason": reason,
+        "status": "approved",
+        "decided_at": ist_now.isoformat(),
+    }
+    try:
+        res = client.table("leave_requests").insert(leave_payload).execute()
+        if res.data:
+            return res.data[0], False
+    except Exception as table_e:
+        if "hrms_leave_type" in str(table_e):
+            try:
+                leave_payload["leave_type"] = "Casual"
+                res = client.table("leave_requests").insert(leave_payload).execute()
+                if res.data:
+                    return res.data[0], False
+            except Exception as fallback_e:
+                logger.error(f"Fallback leave insert failed: {fallback_e}")
+        else:
+            logger.error(f"Direct leave write failed: {table_e}")
+    return leave_payload, False
+
+
 def _do_checkin(client, user_id, today_str, ist_now, lat, lng, within, site_id, shift):
     # Check if a check-in already exists today in database to prevent duplicate check-in
     try:
@@ -926,7 +1012,7 @@ def process_whatsapp_event(payload: dict) -> dict:
 
     # 0. Check if today is a non-working day (Sunday, 2nd/4th Saturday, or Company Holiday)
     off_reason = check_non_working_day(client, ist_now, today_str)
-    if off_reason and intent in ("checkin", "location"):
+    if off_reason and intent in ("checkin", "location", "on_leave"):
         if not throttle_outbound(norm, "off_day", 300):
             send_whatsapp_message(
                 from_phone,
@@ -1037,6 +1123,36 @@ def process_whatsapp_event(payload: dict) -> dict:
     if intent == "ack":
         # Ignore emojis (👍, ❤️, 🙏) and acknowledgments ("ok", "thanks") — do not trigger check-out
         return {"status": "ack_ignored"}
+
+    # ------------------------- ON LEAVE -------------------------
+    if intent == "on_leave":
+        if checked_out:
+            return say_done()
+
+        if checked_in:
+            if not throttle_outbound(norm, "already_checked_in", 300):
+                send_whatsapp_message(
+                    from_phone,
+                    f"Hi {name}, you have already checked in today at {_fmt_time(rec['check_in_at'])}.\n"
+                    f"Please contact HR if you need to switch today to leave.",
+                )
+            return {"status": "already_checked_in"}
+
+        _, already_on_leave = record_leave_in_supabase(client, user_id, today_str, ist_now)
+        if already_on_leave:
+            if not throttle_outbound(norm, "on_leave", 300):
+                send_whatsapp_message(
+                    from_phone,
+                    f"Okay {name}, you are already marked on leave for today ({today_str}).",
+                )
+            return {"status": "already_on_leave"}
+
+        if not throttle_outbound(norm, "on_leave", 300):
+            send_whatsapp_message(
+                from_phone,
+                f"Okay {name}, on leave! Your leave has been noted for today ({today_str}) and updated on the calendar.",
+            )
+        return {"status": "on_leave_recorded", "date": today_str}
 
     # ------------------------- CHECK-IN -------------------------
     if intent == "checkin":
@@ -1422,11 +1538,15 @@ def auto_checkout_open_records(client=None) -> dict:
     client = client or get_admin_client() or supabase_anon
     today = get_ist_today_str()
 
-    open_recs = client.table("attendance_records").select("id, user_id, date, check_in_at") \
+    open_recs = client.table("attendance_records").select("id, user_id, date, check_in_at, notes") \
         .lt("date", today).not_.is_("check_in_at", "null").is_("check_out_at", "null").execute().data or []
 
     flagged = 0
     for r in open_recs:
+        # Skip records already flagged as Missing Check-Out so we never spam all past days again
+        if (r.get("notes") or "").strip() == "Missing Check-Out":
+            continue
+
         rec_date_str = r.get("date") or today
         upd = _update_record(client, r["id"], {
             "pending_action": None,
@@ -1439,7 +1559,7 @@ def auto_checkout_open_records(client=None) -> dict:
 
         p = None
         try:
-            p = client.table("profiles").select("full_name, phone").eq("id", r["user_id"]).single().execute().data
+            p = client.table("profiles").select("full_name, phone, is_active").eq("id", r["user_id"]).single().execute().data
         except Exception:
             p = None
         if not p:
@@ -1448,11 +1568,13 @@ def auto_checkout_open_records(client=None) -> dict:
                     p = ap
                     break
         try:
-            if p and p.get("phone"):
-                send_whatsapp_message(
-                    p["phone"],
-                    f"Hi {p.get('full_name') or ''}, you didn't check out on {rec_date_str}. Your attendance record has been flagged on the dashboard as 'Missing Check-Out'. Please inform HR to regularize your hours.",
-                )
+            if p and p.get("is_active") is not False and p.get("phone"):
+                claimed, _ = _claim_reminder(client, "missing_checkout", r["user_id"], rec_date_str)
+                if claimed:
+                    send_whatsapp_message(
+                        p["phone"],
+                        f"Hi {p.get('full_name') or ''}, you didn't check out on {rec_date_str}. Your attendance record has been flagged on the dashboard as 'Missing Check-Out'. Please inform HR to regularize your hours.",
+                    )
         except Exception:
             pass
 
