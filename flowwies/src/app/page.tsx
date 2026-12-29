@@ -90,6 +90,7 @@ interface LeaveBalance {
   earned_days?: number;
   monthly_quota?: number;
   used_this_month?: number;
+  wfh_this_month?: number;
   remaining_this_month?: number;
 }
 
@@ -292,6 +293,8 @@ export default function FlowwiesApp() {
   const [pendingLeaveCount, setPendingLeaveCount] = useState<number>(0);
   const [nextHoliday, setNextHoliday] = useState<any>(null);
   const [myLeaves, setMyLeaves] = useState<LeaveRequest[]>([]);
+  const [showMyRequests, setShowMyRequests] = useState<boolean>(false);
+  const [myRequestsFilter, setMyRequestsFilter] = useState<"all" | "pending" | "approved" | "declined">("all");
   const [leaveApprovals, setLeaveApprovals] = useState<LeaveRequest[]>([]);
   const [calendarLeaves, setCalendarLeaves] = useState<LeaveRequest[]>([]);
   const [calHolidays, setCalHolidays] = useState<any[]>([]);
@@ -469,6 +472,28 @@ export default function FlowwiesApp() {
     }, 4000);
     return () => clearInterval(t);
   }, []);
+
+  // Auto-refresh attendance & calendar so WhatsApp check-ins / On Leave updates flash live on dashboard
+  useEffect(() => {
+    const jwt = session?.access_token;
+    if (!jwt) return;
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      const headers = { Authorization: `Bearer ${jwt}` };
+      fetch(`${API_URL}/hrms/attendance/today`, { headers })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d) setAttendanceToday(d); })
+        .catch(() => {});
+      if (profile?.is_manager) {
+        fetch(`${API_URL}/hrms/attendance/team`, { headers })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => { if (d) setTeamAttendanceToday(d); })
+          .catch(() => {});
+      }
+      loadCalendar(jwt, calMonth, calYear);
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [session?.access_token, profile?.is_manager, calMonth, calYear]);
 
   // Fetch real Supabase session on load
   useEffect(() => {
@@ -664,12 +689,16 @@ export default function FlowwiesApp() {
         const used = d.used_this_month !== undefined
           ? d.used_this_month
           : (d.taken_this_month !== undefined ? d.taken_this_month : (d.balance?.used_this_month !== undefined ? d.balance.used_this_month : 0));
+        const wfh = d.wfh_this_month !== undefined
+          ? d.wfh_this_month
+          : (d.balance?.wfh_this_month !== undefined ? d.balance.wfh_this_month : 0);
         const quota = d.monthly_allowance ?? d.balance?.monthly_quota ?? 2.0;
 
         setLeaveBalance({
           casual_days: Number(remaining ?? 2),
           remaining_this_month: Number(remaining ?? 2),
           used_this_month: Number(used ?? 0),
+          wfh_this_month: Number(wfh ?? 0),
           monthly_quota: Number(quota ?? 2),
         });
         setPendingLeaveCount(d.pending_count || 0);
@@ -714,7 +743,7 @@ export default function FlowwiesApp() {
       .then((d) => {
         if (Array.isArray(d)) {
           setTeamMembers(d);
-          const firstOther = d.find((u) => u.id !== currentUserId);
+          const firstOther = d.find((u) => u.id !== currentUserId && u.is_active !== false);
           if (firstOther) setNomineeId(firstOther.id);
         }
       })
@@ -2127,7 +2156,7 @@ export default function FlowwiesApp() {
     const siteInfo = attendanceSites.length > 0 ? attendanceSites[0] : { name: "Alt.F Coworking", radius_meters: 200, latitude: 28.5034, longitude: 77.4054 };
 
     return (
-      <div className="space-y-8">
+      <div className="space-y-8 pt-6 sm:pt-8">
         {/* Simple Sundar Header */}
         <div className="flex flex-wrap items-center justify-between gap-4 mb-8">
           <div>
@@ -2255,8 +2284,9 @@ export default function FlowwiesApp() {
                           <Radio size={13} className="animate-pulse text-emerald-600" /> Checked In
                         </span>
                       ) : attendanceToday?.is_on_leave ? (
-                        <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-purple-100 text-purple-900 border border-purple-400">
-                          On Approved Leave
+                        <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-purple-100 text-purple-900 border border-purple-400 animate-pulse inline-flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-purple-600 animate-ping" />
+                          On Leave
                         </span>
                       ) : attendanceToday?.is_holiday ? (
                         <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-amber-100 text-amber-900 border border-amber-400">
@@ -2615,13 +2645,34 @@ export default function FlowwiesApp() {
                   {teamAttendanceToday?.summary?.late || 0}
                 </span>
               </div>
-              <div className="bg-purple-50 rounded-2xl border-2 border-purple-600 p-4 shadow-[2px_2px_0_var(--hard)]">
-                <span className="text-xs font-bold text-purple-800 block uppercase">On Leave</span>
+              <div className={`bg-purple-50 rounded-2xl border-2 border-purple-600 p-4 shadow-[2px_2px_0_var(--hard)] ${(teamAttendanceToday?.summary?.on_leave || 0) > 0 ? "ring-2 ring-purple-300" : ""}`}>
+                <span className="text-xs font-bold text-purple-800 uppercase flex items-center gap-1.5">
+                  {(teamAttendanceToday?.summary?.on_leave || 0) > 0 && (
+                    <span className="w-2 h-2 rounded-full bg-purple-600 animate-ping inline-block" />
+                  )}
+                  On Leave
+                </span>
                 <span className="text-2xl font-black text-purple-900">
                   {teamAttendanceToday?.summary?.on_leave || 0}
                 </span>
               </div>
             </div>
+
+            {(teamAttendanceToday?.members || []).some((m: any) => m.status === "on_leave") && (
+              <div className="mb-6 p-4 rounded-2xl bg-purple-50 border-2 border-purple-600 shadow-[3px_3px_0_var(--hard)] flex flex-wrap items-center gap-2">
+                <span className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-purple-200 text-purple-950 border border-purple-500 animate-pulse inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-purple-700 animate-ping" />
+                  ON LEAVE TODAY
+                </span>
+                <span className="text-sm font-bold text-purple-950">
+                  {(teamAttendanceToday?.members || [])
+                    .filter((m: any) => m.status === "on_leave")
+                    .map((m: any) => m.employee?.full_name)
+                    .filter(Boolean)
+                    .join(", ")}
+                </span>
+              </div>
+            )}
 
             {/* Team Table */}
             <div className="bg-white rounded-3xl border-2 border-[var(--ink)] p-6 md:p-8 shadow-[4px_4px_0_var(--hard)]">
@@ -2737,10 +2788,13 @@ export default function FlowwiesApp() {
                                     className={`text-xs font-extrabold px-2.5 py-1 rounded-full capitalize ${m.status === "checked_in" || m.status === "checked_out"
                                       ? "bg-emerald-100 text-emerald-900 border border-emerald-300"
                                       : m.status === "on_leave"
-                                        ? "bg-purple-100 text-purple-900 border border-purple-300"
+                                        ? "bg-purple-100 text-purple-900 border border-purple-400 animate-pulse inline-flex items-center gap-1.5"
                                         : "bg-gray-100 text-gray-700 border border-gray-300"
                                       }`}
                                   >
+                                    {m.status === "on_leave" && (
+                                      <span className="w-2 h-2 rounded-full bg-purple-600 animate-ping" />
+                                    )}
                                     {m.status.replace("_", " ")}
                                   </span>
                                 )}
@@ -3237,7 +3291,7 @@ export default function FlowwiesApp() {
       <main className="wrap py-8">
         {/* VIEW 1: REIMBURSEMENTS TAB */}
         {activeTab === "reimbursements" ? (
-          <div>
+          <div className="pt-6 sm:pt-8">
             <div className="mb-8">
               <h2 className="text-4xl font-extrabold mb-2">Spent it? Claim your reimbursement.</h2>
               <p className="text-[var(--muted)]">Submit expense claims for swift approval and direct reimbursement.</p>
@@ -3889,7 +3943,7 @@ export default function FlowwiesApp() {
                   <div className="flow-card bg-white dark:bg-[var(--card)] border-[var(--line2)] p-5 flex items-center justify-between shadow-[4px_4px_0_var(--hard)]">
                     <div>
                       <div className="text-xs uppercase font-extrabold tracking-wider text-[var(--v)] flex items-center gap-1.5">
-                        <span className={`w-2 h-2 rounded-full ${attendanceToday?.is_checked_in ? "bg-emerald-500 animate-pulse" : "bg-gray-400"}`} />
+                        <span className={`w-2 h-2 rounded-full ${attendanceToday?.is_checked_in ? "bg-emerald-500 animate-pulse" : attendanceToday?.is_on_leave ? "bg-purple-600 animate-ping" : "bg-gray-400"}`} />
                         Today&apos;s Attendance
                       </div>
                       {attendanceToday?.is_checked_in ? (
@@ -3906,6 +3960,18 @@ export default function FlowwiesApp() {
                             {attendanceToday.is_checked_out
                               ? `Checked out at ${new Date(attendanceToday.record.check_out_at).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })} (${attendanceToday.record?.work_hours || ""} hrs)`
                               : "Checked in · Day in progress"}
+                          </div>
+                        </div>
+                      ) : attendanceToday?.is_on_leave ? (
+                        <div>
+                          <div className="text-xl font-black mt-0.5 text-purple-900 flex items-center gap-2">
+                            On Leave
+                            <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-purple-100 text-purple-900 border border-purple-400 animate-pulse">
+                              On Leave
+                            </span>
+                          </div>
+                          <div className="text-xs text-[var(--muted)] mt-0.5">
+                            {attendanceToday.leave_info?.reason || "Approved leave for today"}
                           </div>
                         </div>
                       ) : (
@@ -3927,11 +3993,14 @@ export default function FlowwiesApp() {
 
                   <div className="flow-card bg-white dark:bg-[var(--card)] border-[var(--line2)] p-5 flex items-center justify-between shadow-[4px_4px_0_var(--hard)]">
                     <div>
-                      <div className="text-xs uppercase font-extrabold tracking-wider text-[var(--v)]">Monthly Leave Balance</div>
-                      <div className="text-2xl font-black mt-0.5">
-                        {leaveBalance.remaining_this_month !== undefined ? leaveBalance.remaining_this_month : 2} / 2 left this month
+                      <div className="text-xs uppercase font-extrabold tracking-wider text-[var(--v)]">Leaves &amp; WFH This Month</div>
+                      <div className="text-2xl font-black mt-0.5 flex items-center gap-3 flex-wrap">
+                        <span>{leaveBalance.used_this_month !== undefined ? leaveBalance.used_this_month : 0} leave(s)</span>
+                        <span className="text-sm font-extrabold px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-900 border border-blue-300">
+                          🏠 {leaveBalance.wfh_this_month !== undefined ? leaveBalance.wfh_this_month : 0} WFH
+                        </span>
                       </div>
-                      <div className="text-xs text-[var(--muted)] mt-0.5">Renews automatically on the 1st</div>
+                      <div className="text-xs text-[var(--muted)] mt-0.5">WFH is tracked separately from leaves</div>
                     </div>
                     <button
                       onClick={() => { const el = document.getElementById("sec-leave"); el?.scrollIntoView({ behavior: "smooth" }); }}
@@ -3954,43 +4023,42 @@ export default function FlowwiesApp() {
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
                 {/* Apply Form & Approvals */}
                 <div className="lg:col-span-5 space-y-6">
-                  {/* Monthly Leave Allowance Summary (2 leaves per month, renews every month) */}
+                  {/* Monthly Leave Summary (shows leaves taken this month) */}
                   <div className="p-4 rounded-2xl border-2 border-[var(--line)] bg-[var(--vt)]/30 space-y-3 shadow-sm">
                     <div className="flex items-center justify-between flex-wrap gap-2">
                       <span className="text-xs font-bold uppercase tracking-wider text-[var(--v)] flex items-center gap-1.5">
                         <span className="w-2 h-2 rounded-full bg-[var(--v)] animate-pulse"></span>
-                        Monthly Leave Quota
+                        Leaves This Month
                       </span>
                       <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-white border border-[var(--line2)] text-[var(--ink)]">
-                        Renews on 1st of every month
+                        {new Date().toLocaleString("en-US", { month: "long", year: "numeric" })}
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-2">
-                      <div className="p-3 bg-white rounded-xl border border-[var(--line2)] shadow-[2px_2px_0_var(--shadow)] text-center">
-                        <div className="text-2xl font-black text-[var(--v)]">
-                          {leaveBalance.remaining_this_month !== undefined ? leaveBalance.remaining_this_month : 2}
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="p-4 bg-white rounded-xl border border-[var(--line2)] shadow-[2px_2px_0_var(--shadow)] flex items-center justify-between">
+                        <div>
+                          <div className="text-xs uppercase font-bold text-[var(--muted)]">Leaves Taken</div>
+                          <div className="text-[11px] text-[var(--muted)] mt-0.5">Approved leave days</div>
                         </div>
-                        <div className="text-[10px] uppercase font-bold text-[var(--muted)] mt-0.5">Left this month</div>
-                      </div>
-
-                      <div className="p-3 bg-white rounded-xl border border-[var(--line2)] shadow-[2px_2px_0_var(--shadow)] text-center">
-                        <div className="text-2xl font-black text-[var(--hard)]">
+                        <div className="text-3xl font-black text-[var(--v)]">
                           {leaveBalance.used_this_month !== undefined ? leaveBalance.used_this_month : 0}
                         </div>
-                        <div className="text-[10px] uppercase font-bold text-[var(--muted)] mt-0.5">Used this month</div>
                       </div>
 
-                      <div className="p-3 bg-white rounded-xl border border-[var(--line2)] shadow-[2px_2px_0_var(--shadow)] text-center">
-                        <div className="text-2xl font-black text-[var(--ink)]">
-                          {leaveBalance.monthly_quota || 2.0}
+                      <div className="p-4 bg-blue-50/70 rounded-xl border border-blue-300 shadow-[2px_2px_0_var(--shadow)] flex items-center justify-between">
+                        <div>
+                          <div className="text-xs uppercase font-bold text-blue-900">WFH Taken</div>
+                          <div className="text-[11px] text-blue-700 mt-0.5">Tracked separately</div>
                         </div>
-                        <div className="text-[10px] uppercase font-bold text-[var(--muted)] mt-0.5">Monthly Quota</div>
+                        <div className="text-3xl font-black text-blue-900">
+                          {leaveBalance.wfh_this_month !== undefined ? leaveBalance.wfh_this_month : 0}
+                        </div>
                       </div>
                     </div>
 
                     <div className="text-[11px] font-medium text-[var(--muted)] leading-tight pt-1">
-                      📌 <b>Policy:</b> Exactly <b>2 leaves in a month</b> that renews every month. Employees also stay on official <b>Birthday Leave 🎂</b> on their birthday.
+                      📌 You can request leave for any number of days. WFH and official <b>Birthday Leave 🎂</b> do not count toward leaves taken.
                     </div>
                   </div>
 
@@ -4099,34 +4167,108 @@ export default function FlowwiesApp() {
                     </div>
                   )}
 
-                  {/* Your Requests from Database */}
-                  <div>
-                    <h3 className="font-bold text-lg mb-2">Your requests</h3>
-                    {myLeaves.length === 0 ? (
-                      <div className="p-4 rounded-xl border-2 border-dashed border-[var(--line2)] text-center text-sm font-bold text-[var(--muted)]">
-                        Nothing requested yet. Rest is allowed.
+                  {/* Your Requests from Database (Collapsible) */}
+                  <div className="rounded-2xl border-2 border-[var(--ink)] bg-white shadow-[3px_3px_0_var(--hard)] overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowMyRequests((prev) => !prev)}
+                      className="w-full px-4 py-3.5 flex items-center justify-between gap-3 bg-white hover:bg-[var(--vs)] transition-colors text-left"
+                      aria-expanded={showMyRequests}
+                    >
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <span className="font-extrabold text-base text-[var(--ink)]">Your requests</span>
+                        <span className="bg-[var(--vt2)] border border-[var(--ink)] text-[var(--ink)] text-xs px-2 py-0.5 rounded-full font-extrabold">
+                          {myLeaves.length}
+                        </span>
+                        {myLeaves.some((r) => r.status === "pending") && (
+                          <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                            {myLeaves.filter((r) => r.status === "pending").length} pending
+                          </span>
+                        )}
                       </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {myLeaves.map((r) => (
-                          <div key={r.id} className="flow-card p-3 flex justify-between items-center">
-                            <div>
-                              <p className="font-bold text-sm">{r.leave_type} Leave ({r.days_count}d)</p>
-                              <p className="text-xs text-[var(--muted)]">{r.start_date} to {r.end_date}</p>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <span className={`flow-tag ${r.status}`}>{r.status}</span>
-                              {r.status === "pending" && (
-                                <button
-                                  onClick={() => handleWithdrawLeave(r.id)}
-                                  className="text-xs text-[var(--muted)] hover:text-red-500 font-bold"
-                                >
-                                  Withdraw
-                                </button>
-                              )}
-                            </div>
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--muted)] shrink-0">
+                        <span>{showMyRequests ? "Hide" : "View"}</span>
+                        <ChevronDown
+                          size={16}
+                          className={`text-[var(--ink)] transition-transform duration-200 ${showMyRequests ? "rotate-180" : ""}`}
+                        />
+                      </div>
+                    </button>
+
+                    {showMyRequests && (
+                      <div className="border-t-2 border-[var(--line)] p-3.5 bg-[var(--vs)]/40 space-y-3">
+                        {myLeaves.length === 0 ? (
+                          <div className="p-4 rounded-xl border-2 border-dashed border-[var(--line2)] bg-white text-center text-sm font-bold text-[var(--muted)]">
+                            Nothing requested yet. Rest is allowed.
                           </div>
-                        ))}
+                        ) : (
+                          <>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {(["all", "pending", "approved", "declined"] as const).map((st) => {
+                                const count = st === "all" ? myLeaves.length : myLeaves.filter((r) => r.status === st).length;
+                                if (st !== "all" && count === 0) return null;
+                                const active = myRequestsFilter === st;
+                                return (
+                                  <button
+                                    key={st}
+                                    type="button"
+                                    onClick={() => setMyRequestsFilter(st)}
+                                    className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold capitalize border transition-all ${
+                                      active
+                                        ? "bg-[var(--vt2)] text-[var(--ink)] border-[var(--ink)] shadow-[1px_1px_0_var(--hard)]"
+                                        : "bg-white text-[var(--muted)] border-[var(--line2)] hover:border-[var(--ink)] hover:text-[var(--ink)]"
+                                    }`}
+                                  >
+                                    {st} ({count})
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
+                              {myLeaves
+                                .filter((r) => myRequestsFilter === "all" || r.status === myRequestsFilter)
+                                .map((r) => {
+                                  const isWfh = (r.leave_type || "").toUpperCase() === "WFH";
+                                  const isOnLeave = (r.leave_type || "").toLowerCase() === "on leave";
+                                  const dateLabel = r.start_date === r.end_date ? r.start_date : `${r.start_date} → ${r.end_date}`;
+                                  return (
+                                    <div
+                                      key={r.id}
+                                      className="p-3 rounded-xl bg-white border border-[var(--line2)] hover:border-[var(--ink)] transition-all flex justify-between items-center gap-3"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <span className="font-extrabold text-sm text-[var(--ink)]">
+                                            {isWfh ? "🏠 WFH" : isOnLeave ? "🌴 On Leave" : `${r.leave_type} Leave`}
+                                          </span>
+                                          <span className="text-[11px] font-extrabold px-1.5 py-0.5 rounded bg-[var(--vt)] text-[var(--v)] border border-[var(--line)]">
+                                            {r.days_count}d
+                                          </span>
+                                        </div>
+                                        <p className="text-xs font-semibold text-[var(--muted)] mt-0.5">{dateLabel}</p>
+                                        {r.reason && (
+                                          <p className="text-[11px] text-[var(--muted)] truncate mt-0.5">{r.reason}</p>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        <span className={`flow-tag ${r.status}`}>{r.status}</span>
+                                        {r.status === "pending" && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleWithdrawLeave(r.id)}
+                                            className="text-xs text-[var(--muted)] hover:text-red-600 font-bold px-1.5 py-0.5 rounded hover:bg-red-50 transition-colors"
+                                          >
+                                            Withdraw
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                            </div>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -4255,6 +4397,17 @@ export default function FlowwiesApp() {
                                   title={`${l.profiles?.full_name}: Work From Home (${l.status})`}
                                 >
                                   🏠 {getInitials(l.profiles?.full_name)} WFH
+                                </span>
+                              );
+                            }
+                            if (l.leave_type === "On Leave") {
+                              return (
+                                <span
+                                  key={li}
+                                  className="block mt-1 text-[10px] rounded px-1.5 py-0.5 truncate border border-purple-400 bg-purple-100 text-purple-900 font-extrabold shadow-sm"
+                                  title={`${l.profiles?.full_name}: On Leave (${l.status})`}
+                                >
+                                  🌴 {getInitials(l.profiles?.full_name)} On Leave
                                 </span>
                               );
                             }
@@ -4786,7 +4939,7 @@ export default function FlowwiesApp() {
                                 className="flow-field"
                               >
                                 {teamMembers
-                                  .filter((m) => m.id !== profile.id)
+                                  .filter((m) => m.id !== profile.id && m.is_active !== false)
                                   .map((m) => (
                                     <option key={m.id} value={m.id}>
                                       {m.full_name} ({m.department})
@@ -5070,7 +5223,7 @@ export default function FlowwiesApp() {
                       >
                         <option value="">Leadership (Default)</option>
                         {teamMembers
-                          .filter((x) => x.id !== viewingMember.id && (x.role === "manager" || x.hrms_role === "manager"))
+                          .filter((x) => x.id !== viewingMember.id && x.is_active !== false && (x.role === "manager" || x.hrms_role === "manager"))
                           .map((x) => (
                             <option key={x.id} value={x.id}>
                               {x.full_name}
@@ -5630,7 +5783,7 @@ export default function FlowwiesApp() {
                   >
                     <option value="">Leadership (Default)</option>
                     {teamMembers
-                      .filter((m) => (m.role === "manager" || m.hrms_role === "manager"))
+                      .filter((m) => m.is_active !== false && (m.role === "manager" || m.hrms_role === "manager"))
                       .map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.full_name}

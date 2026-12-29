@@ -554,9 +554,10 @@ def get_leave_summary(user=Depends(get_current_user)):
     today = datetime.now(timezone.utc)
     current_month_str = today.strftime("%Y-%m")
 
-    # Fetch user's leave requests to compute monthly 2-day quota
+    # Fetch user's leave requests to compute monthly leaves taken & WFH separately
     requests = get_leave_requests(client, user_id=user.id).data or []
     taken_this_month = 0.0
+    wfh_this_month = 0.0
     pending_count = 0
 
     for r in requests:
@@ -564,13 +565,15 @@ def get_leave_summary(user=Depends(get_current_user)):
         if st == "pending":
             pending_count += 1
         elif st == "approved":
-            # Exclude birthday leave if any
             l_type = (r.get("leave_type") or "").strip().lower()
-            if l_type != "birthday":
-                s_date = str(r.get("start_date") or "")[:7]
-                e_date = str(r.get("end_date") or "")[:7]
-                if s_date == current_month_str or e_date == current_month_str:
-                    taken_this_month += float(r.get("days_count", 0) or 0)
+            s_date = str(r.get("start_date") or "")[:7]
+            e_date = str(r.get("end_date") or "")[:7]
+            if s_date == current_month_str or e_date == current_month_str:
+                days_val = float(r.get("days_count", 0) or 0)
+                if l_type == "wfh":
+                    wfh_this_month += days_val
+                elif l_type != "birthday":
+                    taken_this_month += days_val
 
     monthly_allowance = 2.0
     remaining_this_month = max(0.0, monthly_allowance - taken_this_month)
@@ -624,6 +627,7 @@ def get_leave_summary(user=Depends(get_current_user)):
         "monthly_allowance": monthly_allowance,
         "taken_this_month": taken_this_month,
         "used_this_month": taken_this_month,
+        "wfh_this_month": wfh_this_month,
         "remaining_this_month": remaining_this_month,
         "month_name": today.strftime("%B %Y"),
         "pending_count": pending_count,
@@ -637,7 +641,8 @@ def get_leave_summary(user=Depends(get_current_user)):
             "remaining": remaining_this_month,
             "remaining_this_month": remaining_this_month,
             "used_this_month": taken_this_month,
-            "taken_this_month": taken_this_month
+            "taken_this_month": taken_this_month,
+            "wfh_this_month": wfh_this_month,
         }
     }
 
@@ -751,27 +756,6 @@ def apply_leave(body: LeaveRequestCreate, user=Depends(get_current_user)):
     days_count = (end_dt - start_dt).days + 1
 
     is_wfh = (body.leave_type or "").strip().upper() == "WFH"
-
-    # Rule: 2 leaves per month, renews every month (WFH does NOT deduct from leave quota)
-    if not is_wfh:
-        req_month_str = start_dt.strftime("%Y-%m")
-        existing_reqs = client.table("leave_requests").select("*").eq("user_id", user.id).execute().data or []
-
-        taken_in_target_month = 0.0
-        for r in existing_reqs:
-            if r.get("status") in ("approved", "pending"):
-                if r.get("leave_type") not in ("Birthday", "WFH"):
-                    if r.get("start_date", "").startswith(req_month_str):
-                        taken_in_target_month += float(r.get("days_count", 0) or 0)
-
-        monthly_allowance = 2.0
-        available = max(0.0, monthly_allowance - taken_in_target_month)
-
-        if days_count > available:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Every employee gets 2 leaves per month (renews every month). You have {available:.1f} leave(s) available for {start_dt.strftime('%B %Y')}. Requested: {days_count} day(s)."
-            )
 
     # Check if user is manager or admin (can auto-approve WFH)
     me = get_hrms_profile(client, user.id).data or {}
@@ -905,25 +889,21 @@ def list_reimbursement_approvals(user=Depends(require_hrms_manager_or_admin)):
         if c.get("user_id") == user.id:
             continue
         c_status = c.get("status")
-        target_mgr = (c.get("target_manager") or "both").lower()
+        target_mgr = (c.get("target_manager") or "both").strip().lower()
 
-        # Check manager routing
+        # Check manager routing: only show pending claims to the designated approver (or everyone if Both/All)
         matches_manager = False
-        if "both" in target_mgr:
+        if not target_mgr or "both" in target_mgr or target_mgr in ("all", "all managers"):
             matches_manager = True
         elif my_name and (my_name in target_mgr or any(part in target_mgr for part in my_name.split() if len(part) > 2)):
             matches_manager = True
-        elif is_admin:
+        elif my_email and my_email in target_mgr:
             matches_manager = True
 
-        if is_admin:
-            if c_status == "pending" and matches_manager:
-                waiting.append(c)
-            elif c_status == "approved":
-                waiting.append(c)
-        else:
-            if c_status == "pending" and matches_manager:
-                waiting.append(c)
+        if c_status == "pending" and matches_manager:
+            waiting.append(c)
+        elif is_admin and c_status == "approved":
+            waiting.append(c)
 
     return waiting
 
