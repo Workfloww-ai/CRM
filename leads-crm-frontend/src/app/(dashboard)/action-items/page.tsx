@@ -12,7 +12,6 @@ import {
   Trash2,
   Search,
   RefreshCw,
-  Sparkles,
   ExternalLink,
   CheckCircle2,
   AlertCircle,

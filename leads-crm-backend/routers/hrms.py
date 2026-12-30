@@ -55,6 +55,7 @@ from models import (
     TeamMemberAdminUpdate,
     TeamMemberCreate,
     LeaveRequestCreate,
+    LeaveRequestUpdate,
     LeaveDecision,
     ReimbursementClaimCreate,
     ClaimDecision,
@@ -828,15 +829,15 @@ def list_holidays(year: Optional[int] = None, user=Depends(get_current_user)):
 
 
 @router.post("/holidays")
-def add_holiday(body: HolidayCreate, user=Depends(require_hrms_manager)):
-    client = get_client_for_user(user.token)
+def add_holiday(body: HolidayCreate, user=Depends(require_hrms_manager_or_admin)):
+    client = get_admin_client() or get_client_for_user(user.token)
     res = add_company_holiday(client, body.name.strip(), body.holiday_date, body.year)
     return {"status": "created", "holiday": res.data[0] if res.data else {"name": body.name, "holiday_date": body.holiday_date}}
 
 
 @router.post("/holidays/upload")
-def upload_holiday_calendar(body: HolidayBulkUpload, user=Depends(require_hrms_manager)):
-    client = get_client_for_user(user.token)
+def upload_holiday_calendar(body: HolidayBulkUpload, user=Depends(require_hrms_manager_or_admin)):
+    client = get_admin_client() or get_client_for_user(user.token)
     items = [{"name": h.name.strip(), "holiday_date": h.holiday_date, "year": h.year} for h in body.holidays]
     if not items:
         raise HTTPException(status_code=400, detail="No holidays provided in payload")
@@ -845,10 +846,23 @@ def upload_holiday_calendar(body: HolidayBulkUpload, user=Depends(require_hrms_m
 
 
 @router.delete("/holidays/{holiday_id}")
-def remove_holiday(holiday_id: str, user=Depends(require_hrms_manager)):
-    client = get_client_for_user(user.token)
+def remove_holiday(holiday_id: str, user=Depends(require_hrms_manager_or_admin)):
+    client = get_admin_client() or get_client_for_user(user.token)
     delete_company_holiday(client, holiday_id)
-    return {"status": "deleted"}
+    return {"status": "deleted", "id": holiday_id}
+
+
+@router.delete("/holidays")
+def clear_holidays(year: Optional[int] = None, user=Depends(require_hrms_manager_or_admin)):
+    """Manager/admin can remove all holidays (or all holidays for a given year) from everyone's calendar."""
+    client = get_admin_client() or get_client_for_user(user.token)
+    q = client.table("company_holidays").delete()
+    if year is not None:
+        q = q.eq("year", year)
+    else:
+        q = q.neq("id", "00000000-0000-0000-0000-000000000000")
+    q.execute()
+    return {"status": "cleared", "year": year}
 
 
 @router.post("/leave/{req_id}/withdraw")
@@ -863,6 +877,69 @@ def withdraw_leave(req_id: str, user=Depends(get_current_user)):
 
     client.table("leave_requests").delete().eq("id", req_id).execute()
     return {"status": "withdrawn"}
+
+
+@router.patch("/leave/{req_id}")
+def update_leave_request_admin(
+    req_id: str,
+    body: LeaveRequestUpdate,
+    user=Depends(require_hrms_manager_or_admin),
+):
+    """Manager/admin can edit any employee's leave request (type, dates, reason, status)."""
+    client = get_admin_client() or get_client_for_user(user.token)
+    existing = client.table("leave_requests").select("*").eq("id", req_id).execute().data
+    if not existing:
+        raise HTTPException(status_code=404, detail="Leave request not found")
+    cur = existing[0]
+
+    start_str = body.start_date or str(cur.get("start_date"))[:10]
+    end_str = body.end_date or str(cur.get("end_date"))[:10]
+    start_dt = datetime.strptime(start_str, "%Y-%m-%d")
+    end_dt = datetime.strptime(end_str, "%Y-%m-%d")
+    if end_dt < start_dt:
+        raise HTTPException(status_code=400, detail="End date cannot be earlier than start date")
+
+    days_count = (end_dt - start_dt).days + 1
+    update_data: dict = {
+        "start_date": start_str,
+        "end_date": end_str,
+        "days_count": days_count,
+    }
+    if body.leave_type is not None:
+        update_data["leave_type"] = body.leave_type.strip()
+    if body.reason is not None:
+        update_data["reason"] = body.reason
+    if body.status is not None:
+        st = body.status.strip().lower()
+        if st not in ("pending", "approved", "declined", "withdrawn"):
+            raise HTTPException(status_code=400, detail="Invalid leave status")
+        update_data["status"] = st
+        update_data["decided_by"] = user.id
+        update_data["decided_at"] = datetime.now(timezone.utc).isoformat()
+
+    try:
+        res = client.table("leave_requests").update(update_data).eq("id", req_id).execute()
+        return res.data[0] if res.data else {**cur, **update_data}
+    except Exception as e:
+        if "hrms_leave_type" in str(e) and "leave_type" in update_data:
+            update_data["leave_type"] = "Casual"
+            res = client.table("leave_requests").update(update_data).eq("id", req_id).execute()
+            return res.data[0] if res.data else {**cur, **update_data}
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.delete("/leave/{req_id}")
+def delete_leave_request_admin(
+    req_id: str,
+    user=Depends(require_hrms_manager_or_admin),
+):
+    """Manager/admin can delete any employee's leave request."""
+    client = get_admin_client() or get_client_for_user(user.token)
+    existing = client.table("leave_requests").select("id").eq("id", req_id).execute().data
+    if not existing:
+        raise HTTPException(status_code=404, detail="Leave request not found")
+    client.table("leave_requests").delete().eq("id", req_id).execute()
+    return {"status": "deleted", "id": req_id}
 
 
 # =========================================================================

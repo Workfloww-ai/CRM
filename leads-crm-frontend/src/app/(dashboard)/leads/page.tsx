@@ -5,7 +5,7 @@ import { supabase } from '@/lib/supabase'
 import { useSidebar } from '@/contexts/SidebarContext'
 import { Modal } from '@/components/ui/Modal'
 import { Badge } from '@/components/ui/Badge'
-import { Search, Plus, Download, Upload, Trash2, History, ChevronLeft, ChevronRight, File, X, FileSpreadsheet, ArrowUpDown, ChevronUp, ChevronDown, Filter, User, Edit2, Save, Loader2, Menu, Copy, Check, CornerUpRight, Globe, ExternalLink, Mic, MicOff, Sparkles, Lightbulb, Clock } from 'lucide-react'
+import { Search, Plus, Download, Upload, Trash2, History, ChevronLeft, ChevronRight, File, X, FileSpreadsheet, ArrowUpDown, ChevronUp, ChevronDown, Filter, User, Edit2, Save, Loader2, Menu, Copy, Check, CornerUpRight, Globe, ExternalLink, Mic, MicOff, Lightbulb, Clock } from 'lucide-react'
 import { API_URL } from '@/lib/api'
 
 type Lead = {
@@ -2121,7 +2121,6 @@ export default function LeadsPage() {
                 <div className="pt-5 border-t border-gray-100 dark:border-neutral-800">
                   <div className="flex items-center justify-between mb-2">
                     <label className="flex items-center gap-1.5 text-[10px] font-bold text-gray-700 dark:text-gray-300 uppercase tracking-widest">
-                      <Sparkles className="w-3.5 h-3.5 text-brand-600 dark:text-brand-400" />
                       <span>Call Insights / Discussion Notes</span>
                     </label>
 
@@ -2171,7 +2170,6 @@ export default function LeadsPage() {
                   {actionItemNotice && (
                     <div className="mb-2 p-2.5 bg-brand-50 dark:bg-brand-950/60 border border-brand-200 dark:border-brand-800 rounded-lg text-xs text-brand-800 dark:text-brand-300 flex items-center justify-between shadow-sm">
                       <div className="flex items-center gap-2">
-                        <Sparkles className="w-4 h-4 text-brand-600 dark:text-brand-400 shrink-0" />
                         <span className="font-medium">{actionItemNotice}</span>
                       </div>
                       <button type="button" onClick={() => setActionItemNotice(null)} className="text-brand-500 hover:text-brand-700 ml-2">

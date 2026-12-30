@@ -783,6 +783,56 @@ class TestAttendanceFlow(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         leave_table.update.assert_called_once_with({"status": "withdrawn"})
 
+    @patch("routers.hrms.get_admin_client")
+    def test_manager_can_edit_and_delete_leave_request(self, mock_admin_client):
+        """Managers can edit any employee's leave (recomputing days_count) or delete it."""
+        from types import SimpleNamespace
+        from auth.permissions import require_hrms_manager_or_admin
+
+        mock_db = MagicMock()
+        mock_admin_client.return_value = mock_db
+        mock_db.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [
+            {
+                "id": "lv-edit-1",
+                "user_id": "emp-uuid-1",
+                "leave_type": "Monthly",
+                "start_date": "2026-12-20",
+                "end_date": "2026-12-20",
+                "days_count": 1.0,
+                "status": "approved",
+            }
+        ]
+        mock_db.table.return_value.update.return_value.eq.return_value.execute.return_value.data = [
+            {
+                "id": "lv-edit-1",
+                "leave_type": "WFH",
+                "start_date": "2026-12-20",
+                "end_date": "2026-12-22",
+                "days_count": 3,
+                "status": "approved",
+            }
+        ]
+
+        app.dependency_overrides[require_hrms_manager_or_admin] = lambda: SimpleNamespace(
+            id="mgr-1", email="mgr@workfloww.ai", role="authenticated", token="tok"
+        )
+        try:
+            res_patch = client.patch("/hrms/leave/lv-edit-1", json={
+                "leave_type": "WFH",
+                "start_date": "2026-12-20",
+                "end_date": "2026-12-22",
+                "status": "approved",
+            })
+            res_del = client.delete("/hrms/leave/lv-edit-1")
+        finally:
+            app.dependency_overrides.pop(require_hrms_manager_or_admin, None)
+
+        self.assertEqual(res_patch.status_code, 200)
+        self.assertEqual(res_patch.json()["days_count"], 3)
+        self.assertEqual(res_patch.json()["leave_type"], "WFH")
+        self.assertEqual(res_del.status_code, 200)
+        self.assertEqual(res_del.json()["status"], "deleted")
+
 
 if __name__ == "__main__":
     unittest.main()

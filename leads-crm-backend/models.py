@@ -253,6 +253,14 @@ class LeaveRequestCreate(BaseModel):
     reason: str
 
 
+class LeaveRequestUpdate(BaseModel):
+    leave_type: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    reason: Optional[str] = None
+    status: Optional[str] = None  # pending | approved | declined | withdrawn
+
+
 class LeaveDecision(BaseModel):
     status: str  # approved | declined
 
