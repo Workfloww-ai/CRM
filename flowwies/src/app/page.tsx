@@ -860,6 +860,7 @@ export default function FlowwiesApp() {
       setEditingAttendance(null);
       loadTeamAttendance(session.access_token, editingAttendance.date);
       loadAttendanceData(session.access_token, profile || undefined);
+      loadCalendar(session.access_token, calMonth, calYear, true);
     } catch {
       showNotification("Error updating attendance.");
     } finally {
@@ -2537,8 +2538,33 @@ export default function FlowwiesApp() {
               <div className="p-5 rounded-2xl bg-[var(--vs)] border border-[var(--line)] flex items-center justify-between">
                 <div>
                   <span className="text-xs font-bold text-[var(--muted)] block uppercase">Assigned Shift</span>
-                  <span className="font-extrabold text-sm text-[var(--ink)]">General Shift • 09:00 AM – 06:00 PM</span>
-                  <span className="text-[11px] text-[var(--muted)] block mt-0.5">15-minute grace tolerance (09:15 AM)</span>
+                  {(() => {
+                    const sh = attendanceToday?.shift;
+                    const fmtT = (t: string | undefined, fb: string) => {
+                      if (!t) return fb;
+                      const [hh, mm] = String(t).split(":").map(Number);
+                      if (isNaN(hh) || isNaN(mm)) return fb;
+                      const ampm = hh >= 12 ? "PM" : "AM";
+                      const h12 = hh % 12 || 12;
+                      return `${String(h12).padStart(2, "0")}:${String(mm).padStart(2, "0")} ${ampm}`;
+                    };
+                    const startStr = fmtT(sh?.start_time, "09:30 AM");
+                    const endStr = fmtT(sh?.end_time, "06:30 PM");
+                    const grace = sh?.grace_minutes ?? 30;
+                    const [shH, shM] = String(sh?.start_time || "09:30:00").split(":").map(Number);
+                    const totalM = (isNaN(shH) ? 9 : shH) * 60 + (isNaN(shM) ? 30 : shM) + Number(grace);
+                    const tolStr = fmtT(`${Math.floor(totalM / 60)}:${totalM % 60}`, "10:00 AM");
+                    return (
+                      <>
+                        <span className="font-extrabold text-sm text-[var(--ink)]">
+                          {sh?.name || "General"} Shift • {startStr} – {endStr}
+                        </span>
+                        <span className="text-[11px] text-[var(--muted)] block mt-0.5">
+                          {grace}-minute grace tolerance ({tolStr})
+                        </span>
+                      </>
+                    );
+                  })()}
                 </div>
                 <div className="w-10 h-10 rounded-xl bg-white border border-[var(--line2)] flex items-center justify-center font-bold text-xs text-[var(--v)]">
                   9h

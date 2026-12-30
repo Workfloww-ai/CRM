@@ -723,6 +723,66 @@ class TestAttendanceFlow(unittest.TestCase):
         self.assertEqual(res.json()["status"], "checked_out")
         self.assertEqual(res.json()["work_hours"], 8.0)
 
+    def test_default_shift_930_with_30min_tolerance(self):
+        """9:30 shift with 30 min tolerance marks <= 10:00 on-time and > 10:00 late."""
+        from routers.attendance import is_checkin_late
+        shift = {"start_time": "09:30:00", "end_time": "18:30:00", "grace_minutes": 30}
+        on_time = datetime(2026, 12, 30, 10, 0, 0, tzinfo=IST)
+        late = datetime(2026, 12, 30, 10, 1, 0, tzinfo=IST)
+        self.assertFalse(is_checkin_late(shift, on_time))
+        self.assertTrue(is_checkin_late(shift, late))
+
+    @patch("routers.attendance.get_admin_client")
+    def test_manual_correction_from_on_leave_updates_calendar_leave(self, mock_admin_client):
+        """Editing an employee from on_leave to checked_out withdraws the single-day leave_requests row."""
+        from types import SimpleNamespace
+        from auth.permissions import require_hrms_manager_or_admin
+
+        mock_db = MagicMock()
+        mock_admin_client.return_value = mock_db
+
+        att_table = MagicMock()
+        att_table.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = []
+        att_table.insert.return_value.execute.return_value.data = [
+            {"id": "rec-new-1", "user_id": "emp-uuid-1", "date": "2026-12-30", "status": "checked_out"}
+        ]
+
+        leave_table = MagicMock()
+        leave_table.select.return_value.eq.return_value.eq.return_value.lte.return_value.gte.return_value.execute.return_value.data = [
+            {
+                "id": "lv-single-1",
+                "user_id": "emp-uuid-1",
+                "leave_type": "On Leave",
+                "start_date": "2026-12-30",
+                "end_date": "2026-12-30",
+                "days_count": 1.0,
+                "status": "approved",
+            }
+        ]
+
+        def table_side_effect(name):
+            return leave_table if name == "leave_requests" else att_table
+
+        mock_db.table.side_effect = table_side_effect
+
+        app.dependency_overrides[require_hrms_manager_or_admin] = lambda: SimpleNamespace(
+            id="mgr-1", email="mgr@workfloww.ai", role="authenticated", token="tok"
+        )
+        try:
+            res = client.post("/hrms/attendance/manual-correction", json={
+                "user_id": "emp-uuid-1",
+                "date": "2026-12-30",
+                "status": "checked_out",
+                "check_in_at": "2026-12-30T09:30:00+05:30",
+                "check_out_at": "2026-12-30T18:30:00+05:30",
+                "notes": "Worked from office",
+            })
+        finally:
+            app.dependency_overrides.pop(require_hrms_manager_or_admin, None)
+
+        self.assertEqual(res.status_code, 200)
+        leave_table.update.assert_called_once_with({"status": "withdrawn"})
+
 
 if __name__ == "__main__":
     unittest.main()

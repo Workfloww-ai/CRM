@@ -342,9 +342,9 @@ class SiteUpdate(BaseModel):
 
 class ShiftCreate(BaseModel):
     name: str
-    start_time: str = "09:00"
-    end_time: str = "18:00"
-    grace_minutes: int = 15
+    start_time: str = "09:30"
+    end_time: str = "18:30"
+    grace_minutes: int = 30
     is_default: bool = False
 
 
