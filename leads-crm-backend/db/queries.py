@@ -531,7 +531,7 @@ def get_leave_requests(client, user_id: str = None):
 
 def get_calendar_leaves(client, start_date: str, end_date: str):
     return client.table("leave_requests").select(
-        "id, user_id, leave_type, start_date, end_date, days_count, status, profiles:profiles!leave_requests_user_id_fkey(full_name, avatar_color, department)"
+        "id, user_id, leave_type, start_date, end_date, days_count, reason, status, profiles:profiles!leave_requests_user_id_fkey(full_name, avatar_color, department)"
     ).gte("end_date", start_date).lte("start_date", end_date).execute()
 
 def create_leave_request(client, data: dict):

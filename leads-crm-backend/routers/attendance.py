@@ -189,7 +189,7 @@ def get_default_shift(client):
             return any_shift.data[0]
     except Exception:
         pass
-    return {"id": None, "name": "General", "start_time": "09:00:00", "end_time": "19:00:00", "grace_minutes": 15}
+    return {"id": None, "name": "General", "start_time": "09:30:00", "end_time": "18:30:00", "grace_minutes": 30}
 
 
 def check_geofence_with_postgis(client, lat: float, lng: float, site_id: str) -> bool:
@@ -224,8 +224,8 @@ def check_geofence_with_postgis(client, lat: float, lng: float, site_id: str) ->
 
 def is_checkin_late(shift: dict, check_in_dt: datetime) -> bool:
     try:
-        st_parts = str(shift.get("start_time", "09:00:00")).split(":")
-        threshold = int(st_parts[0]) * 60 + int(st_parts[1]) + int(shift.get("grace_minutes", 15))
+        st_parts = str(shift.get("start_time", "09:30:00")).split(":")
+        threshold = int(st_parts[0]) * 60 + int(st_parts[1]) + int(shift.get("grace_minutes", 30))
         return (check_in_dt.hour * 60 + check_in_dt.minute) > threshold
     except Exception:
         return False
@@ -499,6 +499,94 @@ def get_my_attendance_history(
     return records[:limit]
 
 
+def _sync_leave_for_manual_correction(client, user_id: str, date_str: str, new_status: str, notes: Optional[str] = None):
+    """Keep leave_requests (and thus the calendar) in sync when a manager edits attendance."""
+    try:
+        overlapping = (
+            client.table("leave_requests")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("status", "approved")
+            .lte("start_date", date_str)
+            .gte("end_date", date_str)
+            .execute()
+            .data
+            or []
+        )
+    except Exception as e:
+        logger.warning(f"leave sync lookup failed: {e}")
+        return
+
+    if new_status in ("on_leave", "wfh"):
+        desired_type = "WFH" if new_status == "wfh" else "On Leave"
+        if overlapping:
+            for lv in overlapping:
+                cur_type = (lv.get("leave_type") or "").strip()
+                if (new_status == "wfh" and cur_type.upper() != "WFH") or (new_status == "on_leave" and cur_type.upper() == "WFH"):
+                    try:
+                        client.table("leave_requests").update({"leave_type": desired_type}).eq("id", lv["id"]).execute()
+                    except Exception as e:
+                        logger.warning(f"leave type sync update failed: {e}")
+            return
+
+        leave_payload = {
+            "user_id": user_id,
+            "leave_type": desired_type,
+            "start_date": date_str,
+            "end_date": date_str,
+            "days_count": 1.0,
+            "reason": notes or ("Work From Home (Manager)" if new_status == "wfh" else "Marked On Leave by Manager"),
+            "status": "approved",
+            "decided_at": get_ist_now().isoformat(),
+        }
+        try:
+            client.table("leave_requests").insert(leave_payload).execute()
+        except Exception as e:
+            if "hrms_leave_type" in str(e):
+                leave_payload["leave_type"] = "Casual"
+                try:
+                    client.table("leave_requests").insert(leave_payload).execute()
+                except Exception as e2:
+                    logger.warning(f"leave sync fallback insert failed: {e2}")
+            else:
+                logger.warning(f"leave sync insert failed: {e}")
+        return
+
+    # Status is NOT on_leave/wfh -> remove/trim any approved leave covering date_str so calendar updates
+    target_dt = datetime.strptime(date_str, "%Y-%m-%d").date()
+    prev_day = (target_dt - timedelta(days=1)).isoformat()
+    next_day = (target_dt + timedelta(days=1)).isoformat()
+
+    for lv in overlapping:
+        s_str = str(lv.get("start_date") or "")[:10]
+        e_str = str(lv.get("end_date") or s_str)[:10]
+        try:
+            if s_str == date_str and e_str == date_str:
+                client.table("leave_requests").update({"status": "withdrawn"}).eq("id", lv["id"]).execute()
+            elif s_str == date_str:
+                new_days = max(1.0, (datetime.strptime(e_str, "%Y-%m-%d").date() - datetime.strptime(next_day, "%Y-%m-%d").date()).days + 1)
+                client.table("leave_requests").update({"start_date": next_day, "days_count": new_days}).eq("id", lv["id"]).execute()
+            elif e_str == date_str:
+                new_days = max(1.0, (datetime.strptime(prev_day, "%Y-%m-%d").date() - datetime.strptime(s_str, "%Y-%m-%d").date()).days + 1)
+                client.table("leave_requests").update({"end_date": prev_day, "days_count": new_days}).eq("id", lv["id"]).execute()
+            elif s_str < date_str < e_str:
+                left_days = max(1.0, (datetime.strptime(prev_day, "%Y-%m-%d").date() - datetime.strptime(s_str, "%Y-%m-%d").date()).days + 1)
+                right_days = max(1.0, (datetime.strptime(e_str, "%Y-%m-%d").date() - datetime.strptime(next_day, "%Y-%m-%d").date()).days + 1)
+                client.table("leave_requests").update({"end_date": prev_day, "days_count": left_days}).eq("id", lv["id"]).execute()
+                client.table("leave_requests").insert({
+                    "user_id": user_id,
+                    "leave_type": lv.get("leave_type") or "Casual",
+                    "start_date": next_day,
+                    "end_date": e_str,
+                    "days_count": right_days,
+                    "reason": lv.get("reason") or "",
+                    "status": "approved",
+                    "decided_at": lv.get("decided_at") or get_ist_now().isoformat(),
+                }).execute()
+        except Exception as e:
+            logger.warning(f"Failed to trim/withdraw leave {lv.get('id')} for {date_str}: {e}")
+
+
 def _apply_manual_correction(client, existing_rec: Optional[dict], user_id: str, date_str: str, body: AttendanceManualCorrection) -> dict:
     """Shared helper for manager/admin manual attendance edits."""
     check_in_at = body.check_in_at if body.check_in_at is not None else (existing_rec or {}).get("check_in_at")
@@ -519,6 +607,8 @@ def _apply_manual_correction(client, existing_rec: Optional[dict], user_id: str,
             status = "checked_in"
         else:
             status = (existing_rec or {}).get("status") or "absent"
+
+    _sync_leave_for_manual_correction(client, user_id, date_str, status, body.notes)
 
     payload = {
         "status": status,

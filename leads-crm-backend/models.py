@@ -253,6 +253,14 @@ class LeaveRequestCreate(BaseModel):
     reason: str
 
 
+class LeaveRequestUpdate(BaseModel):
+    leave_type: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    reason: Optional[str] = None
+    status: Optional[str] = None  # pending | approved | declined | withdrawn
+
+
 class LeaveDecision(BaseModel):
     status: str  # approved | declined
 
@@ -342,9 +350,9 @@ class SiteUpdate(BaseModel):
 
 class ShiftCreate(BaseModel):
     name: str
-    start_time: str = "09:00"
-    end_time: str = "18:00"
-    grace_minutes: int = 15
+    start_time: str = "09:30"
+    end_time: str = "18:30"
+    grace_minutes: int = 30
     is_default: bool = False
 
 

@@ -23,7 +23,6 @@ import {
   Heart,
   Eye,
   EyeOff,
-  Sparkles,
   UserPlus,
   Plus,
   Search,
@@ -315,6 +314,24 @@ export default function FlowwiesApp() {
   // Holiday calendar management states (Manager only)
   const [showAddHolidayModal, setShowAddHolidayModal] = useState(false);
   const [showUploadHolidayModal, setShowUploadHolidayModal] = useState(false);
+  const [showManageHolidaysModal, setShowManageHolidaysModal] = useState(false);
+  const [editingLeave, setEditingLeave] = useState<{
+    id: string;
+    employeeName: string;
+    leave_type: string;
+    start_date: string;
+    end_date: string;
+    reason: string;
+    status: string;
+  } | null>(null);
+  const [savingLeaveEdit, setSavingLeaveEdit] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [confirmLoading, setConfirmLoading] = useState(false);
   const [newHolidayName, setNewHolidayName] = useState("");
   const [newHolidayDate, setNewHolidayDate] = useState("");
   const [bulkHolidayText, setBulkHolidayText] = useState("");
@@ -860,6 +877,7 @@ export default function FlowwiesApp() {
       setEditingAttendance(null);
       loadTeamAttendance(session.access_token, editingAttendance.date);
       loadAttendanceData(session.access_token, profile || undefined);
+      loadCalendar(session.access_token, calMonth, calYear, true);
     } catch {
       showNotification("Error updating attendance.");
     } finally {
@@ -1254,22 +1272,137 @@ export default function FlowwiesApp() {
     }
   };
 
-  const handleDeleteHoliday = async (holidayId: string) => {
-    if (!confirm("Are you sure you want to remove this holiday?")) return;
+  const handleDeleteHoliday = (holidayId: string) => {
+    setConfirmDialog({
+      title: "Remove Holiday",
+      message: "Are you sure you want to remove this holiday from everyone's calendar?",
+      confirmLabel: "Remove Holiday",
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`${API_URL}/hrms/holidays/${holidayId}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            showNotification("Holiday removed from everyone's calendar.");
+            loadCalendar(token, calMonth, calYear);
+            if (profile) fetchAllData(token, profile.id, profile);
+          } else {
+            const err = await res.json().catch(() => ({}));
+            showNotification(err.detail || "Failed to delete holiday.");
+          }
+        } catch {
+          showNotification("Error deleting holiday.");
+        }
+      },
+    });
+  };
+
+  const handleClearYearHolidays = (yearToClear: number) => {
+    setConfirmDialog({
+      title: `Clear ${yearToClear} Holidays`,
+      message: `Remove ALL ${yearToClear} company holidays from everyone's calendar?`,
+      confirmLabel: "Clear All",
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`${API_URL}/hrms/holidays?year=${yearToClear}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            showNotification(`All ${yearToClear} holidays removed from everyone's calendar.`);
+            setShowManageHolidaysModal(false);
+            loadCalendar(token, calMonth, calYear);
+            if (profile) fetchAllData(token, profile.id, profile);
+          } else {
+            const err = await res.json().catch(() => ({}));
+            showNotification(err.detail || "Failed to clear holidays.");
+          }
+        } catch {
+          showNotification("Error clearing holidays.");
+        }
+      },
+    });
+  };
+
+  const openEditLeaveModal = (l: LeaveRequest) => {
+    if (!profile?.is_manager || l.is_birthday) return;
+    setEditingLeave({
+      id: l.id,
+      employeeName: l.profiles?.full_name || "Team Member",
+      leave_type: l.leave_type || "Monthly",
+      start_date: l.start_date,
+      end_date: l.end_date,
+      reason: l.reason || "",
+      status: l.status || "approved",
+    });
+  };
+
+  const handleSaveLeaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingLeave || !token) return;
+    setSavingLeaveEdit(true);
     try {
-      const res = await fetch(`${API_URL}/hrms/holidays/${holidayId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
+      const res = await fetch(`${API_URL}/hrms/leave/${editingLeave.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          leave_type: editingLeave.leave_type,
+          start_date: editingLeave.start_date,
+          end_date: editingLeave.end_date,
+          reason: editingLeave.reason,
+          status: editingLeave.status,
+        }),
       });
-      if (res.ok) {
-        showNotification("Holiday removed from calendar.");
-        loadCalendar(token, calMonth, calYear);
-      } else {
-        showNotification("Failed to delete holiday.");
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showNotification(err.detail || "Failed to update leave.");
+        return;
       }
-    } catch (e) {
-      showNotification("Error deleting holiday.");
+      showNotification(`Updated leave for ${editingLeave.employeeName}.`);
+      setEditingLeave(null);
+      loadCalendar(token, calMonth, calYear);
+      if (profile) fetchAllData(token, profile.id, profile);
+    } catch {
+      showNotification("Error updating leave.");
+    } finally {
+      setSavingLeaveEdit(false);
     }
+  };
+
+  const handleDeleteLeaveAdmin = () => {
+    if (!editingLeave || !token) return;
+    const targetLeave = editingLeave;
+    setConfirmDialog({
+      title: "Delete Leave",
+      message: `Delete this leave for ${targetLeave.employeeName}?`,
+      confirmLabel: "Delete Leave",
+      onConfirm: async () => {
+        setSavingLeaveEdit(true);
+        try {
+          const res = await fetch(`${API_URL}/hrms/leave/${targetLeave.id}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            showNotification(err.detail || "Failed to delete leave.");
+            return;
+          }
+          showNotification(`Removed leave for ${targetLeave.employeeName}.`);
+          setEditingLeave(null);
+          loadCalendar(token, calMonth, calYear);
+          if (profile) fetchAllData(token, profile.id, profile);
+        } catch {
+          showNotification("Error deleting leave.");
+        } finally {
+          setSavingLeaveEdit(false);
+        }
+      },
+    });
   };
 
   // Reimbursements Actions
@@ -1479,26 +1612,30 @@ export default function FlowwiesApp() {
       return;
     }
     const label = name ? `${name}${monthYear ? ` (${monthYear})` : ""}` : "this record";
-    if (!window.confirm(`Are you sure you want to remove ${label} from Hall of Flex?`)) {
-      return;
-    }
-    try {
-      const res = await fetch(`${API_URL}/hrms/talent/${talentId}`, {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (res.ok) {
-        showNotification(`Removed ${label}.`);
-        if (profile) fetchAllData(token, profile.id, profile);
-      } else {
-        const data = await res.json().catch(() => ({}));
-        showNotification(data.detail || "Could not delete record.");
-      }
-    } catch (e) {
-      showNotification("Could not delete record.");
-    }
+    setConfirmDialog({
+      title: "Remove from Hall of Flex",
+      message: `Are you sure you want to remove ${label} from Hall of Flex?`,
+      confirmLabel: "Remove",
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`${API_URL}/hrms/talent/${talentId}`, {
+            method: "DELETE",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          });
+          if (res.ok) {
+            showNotification(`Removed ${label}.`);
+            if (profile) fetchAllData(token, profile.id, profile);
+          } else {
+            const data = await res.json().catch(() => ({}));
+            showNotification(data.detail || "Could not delete record.");
+          }
+        } catch (err) {
+          showNotification("Error deleting record.");
+        }
+      },
+    });
   };
 
   // Policy Edit
@@ -1569,22 +1706,28 @@ export default function FlowwiesApp() {
   };
 
   // Delete Policy (Manager only)
-  const handleDeletePolicy = async (policyId: string) => {
-    if (!confirm("Are you sure you want to delete this rule?")) return;
-    try {
-      const res = await fetch(`${API_URL}/hrms/policies/${policyId}`, {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (res.ok) {
-        showNotification("Rule removed.");
-        if (profile) fetchAllData(token, profile.id, profile);
-      }
-    } catch (e) {
-      showNotification("Failed to delete rule.");
-    }
+  const handleDeletePolicy = (policyId: string) => {
+    setConfirmDialog({
+      title: "Delete Rule",
+      message: "Are you sure you want to delete this rule?",
+      confirmLabel: "Delete Rule",
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`${API_URL}/hrms/policies/${policyId}`, {
+            method: "DELETE",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          });
+          if (res.ok) {
+            showNotification("Rule removed.");
+            if (profile) fetchAllData(token, profile.id, profile);
+          }
+        } catch (e) {
+          showNotification("Failed to delete rule.");
+        }
+      },
+    });
   };
 
   // People & Access (Manager only)
@@ -2537,8 +2680,33 @@ export default function FlowwiesApp() {
               <div className="p-5 rounded-2xl bg-[var(--vs)] border border-[var(--line)] flex items-center justify-between">
                 <div>
                   <span className="text-xs font-bold text-[var(--muted)] block uppercase">Assigned Shift</span>
-                  <span className="font-extrabold text-sm text-[var(--ink)]">General Shift • 09:00 AM – 06:00 PM</span>
-                  <span className="text-[11px] text-[var(--muted)] block mt-0.5">15-minute grace tolerance (09:15 AM)</span>
+                  {(() => {
+                    const sh = attendanceToday?.shift;
+                    const fmtT = (t: string | undefined, fb: string) => {
+                      if (!t) return fb;
+                      const [hh, mm] = String(t).split(":").map(Number);
+                      if (isNaN(hh) || isNaN(mm)) return fb;
+                      const ampm = hh >= 12 ? "PM" : "AM";
+                      const h12 = hh % 12 || 12;
+                      return `${String(h12).padStart(2, "0")}:${String(mm).padStart(2, "0")} ${ampm}`;
+                    };
+                    const startStr = fmtT(sh?.start_time, "09:30 AM");
+                    const endStr = fmtT(sh?.end_time, "06:30 PM");
+                    const grace = sh?.grace_minutes ?? 30;
+                    const [shH, shM] = String(sh?.start_time || "09:30:00").split(":").map(Number);
+                    const totalM = (isNaN(shH) ? 9 : shH) * 60 + (isNaN(shM) ? 30 : shM) + Number(grace);
+                    const tolStr = fmtT(`${Math.floor(totalM / 60)}:${totalM % 60}`, "10:00 AM");
+                    return (
+                      <>
+                        <span className="font-extrabold text-sm text-[var(--ink)]">
+                          {sh?.name || "General"} Shift • {startStr} – {endStr}
+                        </span>
+                        <span className="text-[11px] text-[var(--muted)] block mt-0.5">
+                          {grace}-minute grace tolerance ({tolStr})
+                        </span>
+                      </>
+                    );
+                  })()}
                 </div>
                 <div className="w-10 h-10 rounded-xl bg-white border border-[var(--line2)] flex items-center justify-center font-bold text-xs text-[var(--v)]">
                   9h
@@ -3244,9 +3412,6 @@ export default function FlowwiesApp() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--bg)] font-sans">
         <div className="text-center">
-          <div className="inline-block animate-spin text-[var(--v)] mb-3">
-            <Sparkles size={36} />
-          </div>
           <h2 className="text-2xl font-bold text-[var(--ink)]">Connecting to Flowwies...</h2>
           <p className="text-[var(--muted)] text-sm">Not if, but when.</p>
         </div>
@@ -4245,10 +4410,6 @@ export default function FlowwiesApp() {
                         </div>
                       </div>
                     </div>
-
-                    <div className="text-[11px] font-medium text-[var(--muted)] leading-tight pt-1">
-                      📌 You can request leave for any number of days. WFH and official <b>Birthday Leave 🎂</b> do not count toward leaves taken.
-                    </div>
                   </div>
 
                   {/* Apply Box */}
@@ -4492,6 +4653,14 @@ export default function FlowwiesApp() {
                           >
                             <span>⬆</span> Upload Calendar
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowManageHolidaysModal(true)}
+                            className="px-2.5 py-1.5 rounded-lg border-2 border-[var(--line)] bg-white text-xs font-bold hover:bg-red-50 hover:border-red-300 transition-all flex items-center gap-1 shadow-sm"
+                            title="View or remove holidays from everyone's calendar"
+                          >
+                            Manage Holidays
+                          </button>
                         </div>
                       )}
 
@@ -4545,8 +4714,8 @@ export default function FlowwiesApp() {
                           <span className="inline-block px-1.5 py-0.5 rounded-full">{cell.dayNum}</span>
 
                           {cell.holiday && (
-                            <div className="group relative mt-1">
-                              <span className="block text-[10px] text-[var(--v)] bg-[var(--vt)] border border-[var(--v)]/30 rounded px-1.5 py-0.5 font-bold truncate">
+                            <div className="group relative mt-1 flex items-center gap-1">
+                              <span className="flex-1 min-w-0 block text-[10px] text-[var(--v)] bg-[var(--vt)] border border-[var(--v)]/30 rounded px-1.5 py-0.5 font-bold truncate">
                                 🎉 {cell.holiday.name}
                               </span>
                               {profile.is_manager && cell.holiday.id && (
@@ -4556,8 +4725,8 @@ export default function FlowwiesApp() {
                                     e.stopPropagation();
                                     handleDeleteHoliday(cell.holiday.id);
                                   }}
-                                  className="hidden group-hover:inline-block absolute right-0.5 top-0.5 text-[9px] bg-red-100 text-red-600 rounded px-1 font-bold hover:bg-red-200"
-                                  title="Delete Holiday"
+                                  className="shrink-0 text-[9px] bg-red-100 text-red-700 border border-red-300 rounded px-1 py-0.5 font-extrabold hover:bg-red-200"
+                                  title="Remove holiday from everyone's calendar"
                                 >
                                   ✕
                                 </button>
@@ -4581,9 +4750,10 @@ export default function FlowwiesApp() {
                               return (
                                 <span
                                   key={li}
+                                  onClick={() => openEditLeaveModal(l)}
                                   className={`block mt-1 text-[10px] rounded px-1.5 py-0.5 truncate border border-blue-400 bg-blue-100 text-blue-900 font-extrabold shadow-sm ${l.status === "pending" ? "border-dashed opacity-80" : ""
-                                    }`}
-                                  title={`${l.profiles?.full_name}: Work From Home (${l.status})`}
+                                    } ${profile.is_manager ? "cursor-pointer hover:ring-1 hover:ring-[var(--ink)]" : ""}`}
+                                  title={`${l.profiles?.full_name}: Work From Home (${l.status})${profile.is_manager ? " · Click to edit" : ""}`}
                                 >
                                   🏠 {getInitials(l.profiles?.full_name)} WFH
                                 </span>
@@ -4593,8 +4763,9 @@ export default function FlowwiesApp() {
                               return (
                                 <span
                                   key={li}
-                                  className="block mt-1 text-[10px] rounded px-1.5 py-0.5 truncate border border-purple-400 bg-purple-100 text-purple-900 font-extrabold shadow-sm"
-                                  title={`${l.profiles?.full_name}: On Leave (${l.status})`}
+                                  onClick={() => openEditLeaveModal(l)}
+                                  className={`block mt-1 text-[10px] rounded px-1.5 py-0.5 truncate border border-purple-400 bg-purple-100 text-purple-900 font-extrabold shadow-sm ${profile.is_manager ? "cursor-pointer hover:ring-1 hover:ring-[var(--ink)]" : ""}`}
+                                  title={`${l.profiles?.full_name}: On Leave (${l.status})${profile.is_manager ? " · Click to edit" : ""}`}
                                 >
                                   🌴 {getInitials(l.profiles?.full_name)} On Leave
                                 </span>
@@ -4603,10 +4774,11 @@ export default function FlowwiesApp() {
                             return (
                               <span
                                 key={li}
+                                onClick={() => openEditLeaveModal(l)}
                                 className={`block mt-1 text-[10px] rounded px-1.5 py-0.5 truncate border border-[var(--line2)] ${l.status === "pending" ? "border-dashed opacity-80" : ""
-                                  }`}
+                                  } ${profile.is_manager ? "cursor-pointer hover:ring-1 hover:ring-[var(--ink)]" : ""}`}
                                 style={{ background: l.profiles?.avatar_color || "#E6E0FF" }}
-                                title={`${l.profiles?.full_name}: ${l.leave_type} (${l.status})`}
+                                title={`${l.profiles?.full_name}: ${l.leave_type} (${l.status})${profile.is_manager ? " · Click to edit" : ""}`}
                               >
                                 {getInitials(l.profiles?.full_name)} {l.leave_type}
                               </span>
@@ -5678,7 +5850,6 @@ export default function FlowwiesApp() {
                       ? "bg-purple-100 border-purple-400 text-purple-900"
                       : "bg-gray-100 border-gray-300 text-gray-600"
                       }`}>
-                      <Sparkles size={14} />
                       CRM Access: {viewingMember.can_access_crm ? "Enabled ↗" : "Disabled ✕"}
                     </div>
                   </div>
@@ -5851,12 +6022,23 @@ export default function FlowwiesApp() {
                                 <span className="font-bold">{l.leave_type || "Leave"}</span> ({l.start_date} to {l.end_date} · {l.days_count} day{l.days_count > 1 ? "s" : ""})
                                 {l.reason && <p className="text-[var(--muted)] text-[11px] mt-0.5">{l.reason}</p>}
                               </div>
-                              <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] uppercase border ${l.status === "approved" ? "bg-emerald-100 text-emerald-800 border-emerald-300" :
-                                l.status === "declined" ? "bg-red-100 text-red-800 border-red-300" :
-                                  "bg-amber-100 text-amber-800 border-amber-300"
-                                }`}>
-                                {l.status}
-                              </span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] uppercase border ${l.status === "approved" ? "bg-emerald-100 text-emerald-800 border-emerald-300" :
+                                  l.status === "declined" ? "bg-red-100 text-red-800 border-red-300" :
+                                    "bg-amber-100 text-amber-800 border-amber-300"
+                                  }`}>
+                                  {l.status}
+                                </span>
+                                {profile?.is_manager && !l.is_birthday && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditLeaveModal(l)}
+                                    className="px-2 py-0.5 rounded-lg border border-[var(--ink)] bg-white hover:bg-[var(--vt2)] text-[10px] font-bold"
+                                  >
+                                    Edit
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -6051,6 +6233,400 @@ export default function FlowwiesApp() {
                 >
                   {isAddingPerson ? "Adding..." : "Add Team Member"}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* UI CONFIRMATION MODAL */}
+      {confirmDialog && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="bg-white rounded-3xl border-2 border-[var(--ink)] shadow-[8px_8px_0_var(--hard)] w-full max-w-sm p-6">
+            <div className="flex items-start justify-between gap-3 mb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-red-100 border border-red-300 text-red-700 flex items-center justify-center shrink-0">
+                  <AlertTriangle size={18} />
+                </div>
+                <h3 className="text-lg font-extrabold text-[var(--ink)]">{confirmDialog.title}</h3>
+              </div>
+              <button
+                type="button"
+                disabled={confirmLoading}
+                onClick={() => setConfirmDialog(null)}
+                className="w-7 h-7 rounded-full border border-[var(--line2)] flex items-center justify-center text-xs font-bold hover:bg-[var(--vs)]"
+              >
+                ✕
+              </button>
+            </div>
+            <p className="text-sm text-[var(--muted)] font-medium mb-5">{confirmDialog.message}</p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={confirmLoading}
+                onClick={() => setConfirmDialog(null)}
+                className="flow-btn sm text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={confirmLoading}
+                onClick={async () => {
+                  setConfirmLoading(true);
+                  try {
+                    await confirmDialog.onConfirm();
+                    setConfirmDialog(null);
+                  } finally {
+                    setConfirmLoading(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-red-100 text-red-900 border-2 border-red-500 font-extrabold text-xs shadow-[2px_2px_0_var(--hard)] hover:bg-red-200 transition-colors"
+              >
+                {confirmLoading ? "Working..." : (confirmDialog.confirmLabel || "Confirm")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT LEAVE MODAL (MANAGER ONLY) */}
+      {editingLeave && profile?.is_manager && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="bg-white rounded-3xl border-2 border-[var(--ink)] shadow-[8px_8px_0_var(--hard)] w-full max-w-md p-6">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-xl font-extrabold text-[var(--ink)]">Edit Leave</h3>
+                <p className="text-xs text-[var(--muted)]">{editingLeave.employeeName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingLeave(null)}
+                className="w-8 h-8 rounded-full border border-[var(--line2)] flex items-center justify-center font-bold hover:bg-[var(--vs)]"
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleSaveLeaveEdit} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold mb-1">Leave Type</label>
+                  <select
+                    value={editingLeave.leave_type}
+                    onChange={(e) => setEditingLeave({ ...editingLeave, leave_type: e.target.value })}
+                    className="flow-field w-full"
+                  >
+                    <option value="Monthly">Monthly Leave</option>
+                    <option value="Casual">Casual</option>
+                    <option value="Sick">Sick</option>
+                    <option value="Earned">Earned</option>
+                    <option value="WFH">Work From Home (WFH)</option>
+                    <option value="On Leave">On Leave</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold mb-1">Status</label>
+                  <select
+                    value={editingLeave.status}
+                    onChange={(e) => setEditingLeave({ ...editingLeave, status: e.target.value })}
+                    className="flow-field w-full"
+                  >
+                    <option value="approved">Approved</option>
+                    <option value="pending">Pending</option>
+                    <option value="declined">Declined</option>
+                    <option value="withdrawn">Withdrawn</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold mb-1">Start Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={editingLeave.start_date}
+                    onChange={(e) => setEditingLeave({ ...editingLeave, start_date: e.target.value })}
+                    className="flow-field w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold mb-1">End Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={editingLeave.end_date}
+                    onChange={(e) => setEditingLeave({ ...editingLeave, end_date: e.target.value })}
+                    className="flow-field w-full"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-bold mb-1">Reason</label>
+                <input
+                  type="text"
+                  value={editingLeave.reason}
+                  onChange={(e) => setEditingLeave({ ...editingLeave, reason: e.target.value })}
+                  className="flow-field w-full"
+                  placeholder="Reason / note"
+                />
+              </div>
+              <div className="flex items-center justify-between pt-3">
+                <button
+                  type="button"
+                  disabled={savingLeaveEdit}
+                  onClick={handleDeleteLeaveAdmin}
+                  className="px-3 py-1.5 rounded-xl bg-red-50 text-red-700 border border-red-300 text-xs font-extrabold hover:bg-red-100"
+                >
+                  Delete Leave
+                </button>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingLeave(null)}
+                    className="flow-btn sm text-xs"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingLeaveEdit}
+                    className="flow-btn pri sm text-xs"
+                  >
+                    {savingLeaveEdit ? "Saving..." : "Save Changes"}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ADD HOLIDAY MODAL (CALENDAR MANAGER ONLY) */}
+      {showManageHolidaysModal && profile?.is_manager && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="bg-white rounded-3xl border-2 border-[var(--ink)] shadow-[8px_8px_0_var(--hard)] w-full max-w-md p-6">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-xl font-extrabold text-[var(--ink)]">Manage Holidays ({calYear})</h3>
+                <p className="text-xs text-[var(--muted)]">Removing a holiday updates the calendar for everyone.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowManageHolidaysModal(false)}
+                className="w-8 h-8 rounded-full border border-[var(--line2)] flex items-center justify-center font-bold hover:bg-[var(--vs)]"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2 max-h-[320px] overflow-y-auto pr-1">
+              {calHolidays.filter((h) => !calYear || String(h.holiday_date || "").startsWith(String(calYear))).length === 0 ? (
+                <div className="p-4 rounded-xl border-2 border-dashed border-[var(--line2)] text-center text-xs font-bold text-[var(--muted)]">
+                  No holidays found for {calYear}.
+                </div>
+              ) : (
+                calHolidays
+                  .filter((h) => !calYear || String(h.holiday_date || "").startsWith(String(calYear)))
+                  .sort((a, b) => String(a.holiday_date).localeCompare(String(b.holiday_date)))
+                  .map((h) => (
+                    <div
+                      key={h.id}
+                      className="p-3 rounded-xl border border-[var(--line2)] bg-[var(--vs)]/40 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm text-[var(--ink)] truncate">🎉 {h.name}</p>
+                        <p className="text-xs text-[var(--muted)]">{h.holiday_date}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteHoliday(h.id)}
+                        className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 border border-red-300 text-xs font-bold hover:bg-red-100 shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))
+              )}
+            </div>
+
+            {calHolidays.some((h) => String(h.holiday_date || "").startsWith(String(calYear))) && (
+              <div className="flex justify-between items-center pt-4 mt-4 border-t border-[var(--line)]">
+                <button
+                  type="button"
+                  onClick={() => handleClearYearHolidays(calYear)}
+                  className="px-3 py-1.5 rounded-xl bg-red-100 text-red-800 border border-red-400 text-xs font-extrabold hover:bg-red-200"
+                >
+                  Clear All ({calYear})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowManageHolidaysModal(false)}
+                  className="flow-btn sm text-xs"
+                >
+                  Done
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* UI CONFIRMATION MODAL */}
+      {confirmDialog && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="bg-white rounded-3xl border-2 border-[var(--ink)] shadow-[8px_8px_0_var(--hard)] w-full max-w-sm p-6">
+            <div className="flex items-start justify-between gap-3 mb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-red-100 border border-red-300 text-red-700 flex items-center justify-center shrink-0">
+                  <AlertTriangle size={18} />
+                </div>
+                <h3 className="text-lg font-extrabold text-[var(--ink)]">{confirmDialog.title}</h3>
+              </div>
+              <button
+                type="button"
+                disabled={confirmLoading}
+                onClick={() => setConfirmDialog(null)}
+                className="w-7 h-7 rounded-full border border-[var(--line2)] flex items-center justify-center text-xs font-bold hover:bg-[var(--vs)]"
+              >
+                ✕
+              </button>
+            </div>
+            <p className="text-sm text-[var(--muted)] font-medium mb-5">{confirmDialog.message}</p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={confirmLoading}
+                onClick={() => setConfirmDialog(null)}
+                className="flow-btn sm text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={confirmLoading}
+                onClick={async () => {
+                  setConfirmLoading(true);
+                  try {
+                    await confirmDialog.onConfirm();
+                    setConfirmDialog(null);
+                  } finally {
+                    setConfirmLoading(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-red-100 text-red-900 border-2 border-red-500 font-extrabold text-xs shadow-[2px_2px_0_var(--hard)] hover:bg-red-200 transition-colors"
+              >
+                {confirmLoading ? "Working..." : (confirmDialog.confirmLabel || "Confirm")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT LEAVE MODAL (MANAGER ONLY) */}
+      {editingLeave && profile?.is_manager && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="bg-white rounded-3xl border-2 border-[var(--ink)] shadow-[8px_8px_0_var(--hard)] w-full max-w-md p-6">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-xl font-extrabold text-[var(--ink)]">Edit Leave</h3>
+                <p className="text-xs text-[var(--muted)]">{editingLeave.employeeName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingLeave(null)}
+                className="w-8 h-8 rounded-full border border-[var(--line2)] flex items-center justify-center font-bold hover:bg-[var(--vs)]"
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleSaveLeaveEdit} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold mb-1">Leave Type</label>
+                  <select
+                    value={editingLeave.leave_type}
+                    onChange={(e) => setEditingLeave({ ...editingLeave, leave_type: e.target.value })}
+                    className="flow-field w-full"
+                  >
+                    <option value="Monthly">Monthly Leave</option>
+                    <option value="Casual">Casual</option>
+                    <option value="Sick">Sick</option>
+                    <option value="Earned">Earned</option>
+                    <option value="WFH">Work From Home (WFH)</option>
+                    <option value="On Leave">On Leave</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold mb-1">Status</label>
+                  <select
+                    value={editingLeave.status}
+                    onChange={(e) => setEditingLeave({ ...editingLeave, status: e.target.value })}
+                    className="flow-field w-full"
+                  >
+                    <option value="approved">Approved</option>
+                    <option value="pending">Pending</option>
+                    <option value="declined">Declined</option>
+                    <option value="withdrawn">Withdrawn</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold mb-1">Start Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={editingLeave.start_date}
+                    onChange={(e) => setEditingLeave({ ...editingLeave, start_date: e.target.value })}
+                    className="flow-field w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold mb-1">End Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={editingLeave.end_date}
+                    onChange={(e) => setEditingLeave({ ...editingLeave, end_date: e.target.value })}
+                    className="flow-field w-full"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-bold mb-1">Reason</label>
+                <input
+                  type="text"
+                  value={editingLeave.reason}
+                  onChange={(e) => setEditingLeave({ ...editingLeave, reason: e.target.value })}
+                  className="flow-field w-full"
+                  placeholder="Reason / note"
+                />
+              </div>
+              <div className="flex items-center justify-between pt-3">
+                <button
+                  type="button"
+                  disabled={savingLeaveEdit}
+                  onClick={handleDeleteLeaveAdmin}
+                  className="px-3 py-1.5 rounded-xl bg-red-50 text-red-700 border border-red-300 text-xs font-extrabold hover:bg-red-100"
+                >
+                  Delete Leave
+                </button>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingLeave(null)}
+                    className="flow-btn sm text-xs"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingLeaveEdit}
+                    className="flow-btn pri sm text-xs"
+                  >
+                    {savingLeaveEdit ? "Saving..." : "Save Changes"}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
